@@ -1,0 +1,26 @@
+diff --git a/engine/Borealis.Backend/BackendDevice.cs b/engine/Borealis.Backend/BackendDevice.cs
+index c5edc21e1..abda0a525 100644
+--- a/engine/Borealis.Backend/BackendDevice.cs
++++ b/engine/Borealis.Backend/BackendDevice.cs
+@@ -2433,6 +2433,21 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+ 		}
+ 	}
+ 
++	/// <summary>The compiled <see cref="MaterialFile"/> behind a loaded material, if present in the cache.</summary>
++	internal MaterialFile LoadedMaterialFile( string material )
++	{
++		if ( string.IsNullOrEmpty( material ) ) return null;
++		lock ( sharedMaterials )
++		{
++			return sharedMaterials.GetValueOrDefault( material ) switch
++			{
++				ConvertedMaterial c => c.File,
++				BackendMaterial b => b.File,
++				_ => null
++			};
++		}
++	}
++
+ 	/// <summary>A view's hold on <paramref name="texture"/> ends (<see cref="HoldMaterialTexture"/>): one already let go of by path goes with its last.</summary>
+ 	internal void ReleaseViewHold( GpuTexture texture )
+ 	{

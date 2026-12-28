@@ -1,0 +1,113 @@
+diff --git a/engine/Sandbox.Engine/Systems/SceneSystem/MapGeometry.cs b/engine/Sandbox.Engine/Systems/SceneSystem/MapGeometry.cs
+index 17684bedf..715d328ec 100644
+--- a/engine/Sandbox.Engine/Systems/SceneSystem/MapGeometry.cs
++++ b/engine/Sandbox.Engine/Systems/SceneSystem/MapGeometry.cs
+@@ -48,6 +48,27 @@ internal sealed class MapGeometry
+ 		this.readModel = readModel;
+ 	}
+ 
++	internal static bool BakedLightingDisabled { get; private set; }
++
++	static readonly List<Instance> ActiveInstances = new();
++
++	internal static void SetBakedLightingDisabled( bool disabled )
++	{
++		if ( BakedLightingDisabled == disabled )
++			return;
++
++		BakedLightingDisabled = disabled;
++
++		Instance[] snapshot;
++		lock ( ActiveInstances )
++			snapshot = ActiveInstances.ToArray();
++
++		foreach ( var instance in snapshot )
++			instance.ApplyBakedLighting();
++	}
++
++	internal ModelFile ReadModel( string path ) => readModel( path );
++
+ 	// Reads a model the map places, for traces: Borealis.Vulkan's reader when the process draws, else from the map's content
+ 	readonly Func<string, ModelFile> readModel;
+ 
+@@ -113,6 +134,7 @@ internal sealed class MapGeometry
+ 		readonly Dictionary<string, List<(int Node, int Item)>> waiting = new( StringComparer.OrdinalIgnoreCase );
+ 
+ 		readonly List<RenderObject> made = new();
++		readonly List<(RenderObject Obj, ShaderParameters Lightmap, ShaderParameters Probe, bool WasLightmapped, bool WasNeedsProbe)> savedLighting = new();
+ 
+ 		// Each model's mesh (every mesh group), held while this instance lives, and its variants (mesh groups, material group)
+ 		readonly Dictionary<string, BorealisMesh> meshes = new( StringComparer.OrdinalIgnoreCase );
+@@ -132,9 +154,31 @@ internal sealed class MapGeometry
+ 			this.gpu = gpu;
+ 			this.world = world;
+ 			this.subWorld = subWorld;
++			lock ( ActiveInstances ) ActiveInstances.Add( this );
+ 			Queue();
+ 		}
+ 
++		internal void ApplyBakedLighting()
++		{
++			var disabled = BakedLightingDisabled;
++			foreach ( var entry in savedLighting )
++			{
++				world.Remove( entry.Obj );
++				if ( entry.Obj is MeshObject mesh )
++				{
++					mesh.LightmapAttributes = disabled ? null : entry.Lightmap;
++					mesh.NeedsLightProbe = !disabled && entry.WasNeedsProbe;
++				}
++				else if ( entry.Obj is AggregateObject agg )
++				{
++					agg.LightmapAttributes = disabled ? null : entry.Lightmap;
++					agg.ProbeAttributes = disabled ? null : entry.Probe;
++					agg.Lightmapped = !disabled && entry.WasLightmapped;
++				}
++				world.Add( entry.Obj );
++			}
++		}
++
+ 		void Queue()
+ 		{
+ 			version = map.Version;
+@@ -197,6 +241,26 @@ internal sealed class MapGeometry
+ 		{
+ 			if ( obj is null ) return;
+ 
++			if ( obj is MeshObject mesh && (mesh.LightmapAttributes is not null || mesh.NeedsLightProbe) )
++			{
++				savedLighting.Add( (mesh, mesh.LightmapAttributes, null, false, mesh.NeedsLightProbe) );
++				if ( BakedLightingDisabled )
++				{
++					mesh.LightmapAttributes = null;
++					mesh.NeedsLightProbe = false;
++				}
++			}
++			else if ( obj is AggregateObject agg && (agg.LightmapAttributes is not null || agg.ProbeAttributes is not null || agg.Lightmapped) )
++			{
++				savedLighting.Add( (agg, agg.LightmapAttributes, agg.ProbeAttributes, agg.Lightmapped, false) );
++				if ( BakedLightingDisabled )
++				{
++					agg.LightmapAttributes = null;
++					agg.ProbeAttributes = null;
++					agg.Lightmapped = false;
++				}
++			}
++
+ 			obj.SubWorld = subWorld;
+ 			obj.Tags = WorldTags;
+ 			world.Add( obj );
+@@ -525,11 +589,13 @@ internal sealed class MapGeometry
+ 		{
+ 			foreach ( var obj in made ) world.Remove( obj );
+ 			made.Clear();
++			savedLighting.Clear();
+ 			waiting.Clear();
+ 		}
+ 
+ 		public void Dispose()
+ 		{
++			lock ( ActiveInstances ) ActiveInstances.Remove( this );
+ 			Clear();
+ 			foreach ( var (_, mesh) in meshes ) gpu.ReleaseModel( mesh );
+ 			meshes.Clear();

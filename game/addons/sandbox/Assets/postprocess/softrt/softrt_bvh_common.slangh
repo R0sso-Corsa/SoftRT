@@ -1,0 +1,799 @@
+// SoftRT shared BVH textured + PBR + multi-layer blendable lookup helpers.
+// Included after sbox/classes/bvh.slangh by trace, reflection, and ReSTIR GI compute shaders.
+
+#ifndef SOFTRT_BVH_COMMON_SLANGH
+#define SOFTRT_BVH_COMMON_SLANGH
+
+struct BvhTriUv
+{
+	uint Uv0;
+	uint Uv1;
+	uint Uv2;
+};
+
+struct BvhTriBlend
+{
+	uint B0;
+	uint B1;
+	uint B2;
+};
+
+struct BvhTriNormal
+{
+	uint N0;
+	uint N1;
+	uint N2;
+};
+
+// [2*m + 0] = (linR, linG, linB, fallbackRoughness)
+// [2*m + 1] = (fallbackMetallic, emissiveScale, matMode [0=emScalar, 1=emMasked, 2=foliage], alphaCutout [0=opaque, >0=ref, -1=skip])
+StructuredBuffer<float4> g_BvhMaterials < Attribute( "BvhMaterials" ); >;
+StructuredBuffer<float4> g_BvhBlendLayers < Attribute( "BvhBlendLayers" ); >; // (tileA, tileB, tileC, tileD), -1 if absent
+StructuredBuffer<float4> g_BvhLayerParams < Attribute( "BvhLayerParams" ); >; // (uvScaleX, uvScaleY, blendSoftness, hasBlendMask) per atlas slot
+StructuredBuffer<BvhTriUv> g_BvhTriUvs < Attribute( "BvhTriUvs" ); >;
+StructuredBuffer<BvhTriBlend> g_BvhTriBlends < Attribute( "BvhTriBlends" ); >;
+StructuredBuffer<BvhTriNormal> g_BvhTriNormals < Attribute( "BvhTriNormals" ); >;
+Texture2D<float4> g_BvhAtlas < Attribute( "BvhAtlas" ); >;
+Texture2D<float4> g_BvhPbrAtlas < Attribute( "BvhPbrAtlas" ); >;
+Texture2D<float4> g_BvhNormalAtlas < Attribute( "BvhNormalAtlas" ); >;
+float4 BvhAtlasParams < Attribute( "BvhAtlasParams" ); Default4( 1.0, 1.0, 1.0, 1.0 ); >; // grid, tileSize, invW, invH
+int HasBvhAtlas < Attribute( "HasBvhAtlas" ); Default( 0 ); >;
+int HasBvhPbrAtlas < Attribute( "HasBvhPbrAtlas" ); Default( 0 ); >;
+int HasBvhNormalAtlas < Attribute( "HasBvhNormalAtlas" ); Default( 0 ); >;
+int EnableTexturedRefl < Attribute( "EnableTexturedRefl" ); Default( 1 ); >;
+float NormalStrength < Attribute( "NormalStrength" ); Default( 1.0 ); >;
+float ParallaxStrength < Attribute( "ParallaxStrength" ); Default( 0.0 ); >;
+
+float2 SoftRtUnpackHalf2( uint p )
+{
+	return float2( f16tof32( p & 0xFFFFu ), f16tof32( p >> 16 ) );
+}
+
+float3 SoftRtUnpackRgb8( uint p )
+{
+	return float3(
+		float( p & 0xFFu ),
+		float( ( p >> 8 ) & 0xFFu ),
+		float( ( p >> 16 ) & 0xFFu )
+	) * ( 1.0 / 255.0 );
+}
+
+float3 SoftRtSrgbToLinearVec( float3 s )
+{
+	float3 lo = s / 12.92;
+	float3 hi = pow( max( ( s + 0.055 ) / 1.055, 0.0 ), 2.4 );
+	return select( s <= 0.04045, lo, hi );
+}
+
+// Signed octahedral decode of a BVH vertex normal packed by Bvh.PackNormalHalf2 (components already in [-1, 1]).
+float3 SoftRtDecodeOctSigned( float2 e )
+{
+	float3 n = float3( e, 1.0 - abs( e.x ) - abs( e.y ) );
+	float t = saturate( -n.z );
+	n.xy += float2( n.x >= 0.0 ? -t : t, n.y >= 0.0 ? -t : t );
+	return normalize( n );
+}
+
+// Smooth barycentrically-interpolated vertex normal for a BVH hit (Bvh::Normal is the flat face normal!).
+// Falls back to the geometric normal when the buffer is empty or the interpolation degenerates.
+float3 SoftRtSmoothNormal( uint triIdx, float2 bary, float3 geometric )
+{
+	uint n, stride;
+	g_BvhTriNormals.GetDimensions( n, stride );
+	if ( triIdx >= n )
+		return geometric;
+
+	BvhTriNormal packed = g_BvhTriNormals[triIdx];
+	float3 s = SoftRtDecodeOctSigned( SoftRtUnpackHalf2( packed.N0 ) ) * ( 1.0 - bary.x - bary.y )
+		+ SoftRtDecodeOctSigned( SoftRtUnpackHalf2( packed.N1 ) ) * bary.x
+		+ SoftRtDecodeOctSigned( SoftRtUnpackHalf2( packed.N2 ) ) * bary.y;
+	float len = length( s );
+	return len > 0.05 ? s / len : geometric;
+}
+
+// Decode Source 2's 0..1 hemi-octahedral tangent-space normal (matches DecodeHemiOctahedronNormal in shading.slangh).
+float3 SoftRtDecodeHemiOct( float2 vHemiOct )
+{
+	float2 vDiamond = float2( vHemiOct.x + vHemiOct.y - 1.00392163, vHemiOct.x - vHemiOct.y );
+	float3 v = float3( vDiamond, 1.0 - abs( vDiamond.x ) - abs( vDiamond.y ) );
+	return normalize( v );
+}
+
+// Reconstructs the per-triangle tangent frame (+U, +V) from the BVH's UV deltas and Gram-Schmidts it
+// against the smooth vertex normal. Returns false on degenerate UVs so callers fall back to the smooth normal.
+bool SoftRtTangentBasis( uint triIdx, float3 smoothN, out float3 outT, out float3 outB )
+{
+	outT = float3( 1.0, 0.0, 0.0 );
+	outB = float3( 0.0, 1.0, 0.0 );
+
+	uint uvN, uvStride;
+	g_BvhTriUvs.GetDimensions( uvN, uvStride );
+	if ( triIdx >= uvN )
+		return false;
+
+	BvhTriangle tri = g_BvhTriangles[triIdx];
+	BvhTriUv packed = g_BvhTriUvs[triIdx];
+	float2 uv0 = SoftRtUnpackHalf2( packed.Uv0 );
+	float2 uv1 = SoftRtUnpackHalf2( packed.Uv1 );
+	float2 uv2 = SoftRtUnpackHalf2( packed.Uv2 );
+	float2 dU1 = uv1 - uv0;
+	float2 dU2 = uv2 - uv0;
+	float det = dU1.x * dU2.y - dU2.x * dU1.y;
+	if ( abs( det ) < 1e-12 || !isfinite( det ) )
+		return false;
+
+	float r = 1.0 / det;
+	float3 T = ( tri.AB * dU2.y - tri.AC * dU1.y ) * r;
+	float3 B = ( tri.AC * dU1.x - tri.AB * dU2.x ) * r;
+
+	T -= smoothN * dot( smoothN, T );
+	float tLen = length( T );
+	if ( tLen < 1e-5 || !isfinite( tLen ) )
+		return false;
+	T /= tLen;
+
+	B -= smoothN * dot( smoothN, B ) + T * dot( T, B );
+	float bLen = length( B );
+	if ( bLen < 1e-5 || !isfinite( bLen ) )
+		return false;
+	B /= bLen;
+
+	outT = T;
+	outB = B;
+	return true;
+}
+
+// Source 2 tangent-space normal map (x right, y up; green points down in UV space) -> world space.
+// NormalStrength blends the authored tilt toward flat +Z (0 = vertex normals only, 1 = authored, 2 = exaggerated).
+float3 SoftRtNormalTsToWs( uint triIdx, float3 smoothN, float3 normalTs )
+{
+	float3 t, b;
+	if ( !SoftRtTangentBasis( triIdx, smoothN, t, b ) )
+		return smoothN;
+	float s = clamp( NormalStrength, 0.0, 2.0 );
+	float3 tilted = normalize( float3( normalTs.xy * s, max( normalTs.z, 0.05 ) ) );
+	float3 n = normalize( t * tilted.x - b * tilted.y + smoothN * tilted.z );
+	if ( !all( isfinite( n ) ) || dot( n, smoothN ) < 0.05 )
+		return smoothN;
+	return n;
+}
+
+// GI-bounce variant: same tilt but scaled down (bounce lighting reads relief without inflating
+// interior lamp bounce — the primary shading pass keeps the full-strength normal).
+float3 SoftRtNormalTsToWsGi( uint triIdx, float3 smoothN, float3 normalTs )
+{
+	float3 t, b;
+	if ( !SoftRtTangentBasis( triIdx, smoothN, t, b ) )
+		return smoothN;
+	float s = clamp( NormalStrength * 0.5, 0.0, 1.0 );
+	float3 tilted = normalize( float3( normalTs.xy * s, max( normalTs.z, 0.05 ) ) );
+	float3 n = normalize( t * tilted.x - b * tilted.y + smoothN * tilted.z );
+	if ( !all( isfinite( n ) ) || dot( n, smoothN ) < 0.05 )
+		return smoothN;
+	return n;
+}
+
+// Parallax Occlusion Mapping: shifts the material UV along the tangent-space view ray until it
+// crosses the height field packed in the normal atlas .b (real AO when available, else decoded-Z).
+// Returns the shifted UV (in the material's own uv space, before uvScale) or false to keep the original.
+// viewDirWs points FROM the surface TOWARD the eye. slot = the material's atlas tile slot.
+bool SoftRtParallaxUv( uint slot, uint triIdx, float3 smoothN, float3 viewDirWs, float2 uv, float2 uvScale,
+	out float2 outUv )
+{
+	outUv = uv;
+	if ( ParallaxStrength <= 0.001 || !all( isfinite( uv ) ) )
+		return false;
+
+	float3 t, b;
+	if ( !SoftRtTangentBasis( triIdx, smoothN, t, b ) )
+		return false;
+
+	// Tangent-space view: same -B flip as SoftRtNormalTsToWs (green points down in UV space).
+	float3 vTs = float3( dot( viewDirWs, t ), -dot( viewDirWs, b ), dot( viewDirWs, smoothN ) );
+	vTs.z = abs( vTs.z );
+	if ( vTs.z < 0.10 )
+		return false; // near-grazing: marches get unstable and the shift would streak
+
+	// World units per UV unit from the raw triangle tangent (|dP/dU|) — consistent bump depth
+	// regardless of each material's tiling density.
+	BvhTriangle tri = g_BvhTriangles[triIdx];
+	BvhTriUv pUv = g_BvhTriUvs[triIdx];
+	float2 uv0 = SoftRtUnpackHalf2( pUv.Uv0 );
+	float2 uv1 = SoftRtUnpackHalf2( pUv.Uv1 );
+	float2 uv2 = SoftRtUnpackHalf2( pUv.Uv2 );
+	float2 dU1 = uv1 - uv0;
+	float2 dU2 = uv2 - uv0;
+	float uvDet = dU1.x * dU2.y - dU2.x * dU1.y;
+	if ( abs( uvDet ) < 1e-12 )
+		return false;
+	float3 rawT = ( tri.AB * dU2.y - tri.AC * dU1.y ) / uvDet;
+	float worldPerUv = length( rawT );
+	if ( worldPerUv < 1e-4 || !isfinite( worldPerUv ) )
+		return false;
+
+	float h0 = g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, SoftRtAtlasUv( slot, uv * uvScale ), 0 ).b;
+	if ( h0 < 0.02 || h0 > 0.999 )
+		return false; // flat height at the hit — nothing to parallax
+
+	// Bump height in world units (mortar grooves ~0.5u), converted to UV via worldPerUv.
+	float depth = ( ParallaxStrength * 0.5 ) / worldPerUv;
+	float2 delta = ( vTs.xy / max( vTs.z, 0.10 ) ) * depth;
+
+	const int STEPS = 10;
+	float2 stepUv = delta / float( STEPS );
+	float2 curUv = uv + delta;           // ray entry at the top of the bump volume
+	float curLayer = 1.0;
+	float stepL = 1.0 / float( STEPS );
+	[unroll]
+	for ( int i = 0; i < STEPS; i++ )
+	{
+		float h = g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, SoftRtAtlasUv( slot, curUv * uvScale ), 0 ).b;
+		if ( h >= curLayer )
+		{
+			// Interpolate between the last two march positions for a smooth (non-steppy) hit.
+			float hPrev = g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, SoftRtAtlasUv( slot, ( curUv + stepUv ) * uvScale ), 0 ).b;
+			float after = h - curLayer;
+			float before = ( curLayer + stepL ) - hPrev;
+			float w = saturate( after / max( after + before, 1e-4 ) );
+			outUv = curUv + stepUv * w;
+			return true;
+		}
+		curLayer -= stepL;
+		curUv -= stepUv;
+	}
+	return false;
+}
+
+// ---- Composite-side full-resolution relief helpers ----
+// The half-res trace buffers carry only SMOOTH lighting; every per-texel relief effect (normal-map
+// NdotL, ambient-orientation lobe, parallax) is re-evaluated per FULL-RES pixel in the composite
+// using these. That is what kills the 2x2-block lattice: half-res data is band-limited to smooth
+// gradients, and all high-frequency shading is synthesized at display resolution.
+
+// Reconstructs the material UV for an arbitrary world point on a triangle (ray/plane intersect +
+// least-squares barycentric). Also returns the raw (unnormalized) world-per-UV tangents for
+// screen-space parallax displacement. UV is affine across a triangle -> this is exact per-pixel.
+bool SoftRtTriUvFromWorld( uint triIdx, float3 camPos, float3 worldPos, out float2 uv, out float3 rawT, out float3 rawB )
+{
+	uv = 0.0;
+	rawT = 0.0;
+	rawB = 0.0;
+	uint uvN, uvStride;
+	g_BvhTriUvs.GetDimensions( uvN, uvStride );
+	if ( triIdx >= uvN )
+		return false;
+
+	BvhTriangle tri = g_BvhTriangles[triIdx];
+	BvhTriUv pUv = g_BvhTriUvs[triIdx];
+	float2 uv0 = SoftRtUnpackHalf2( pUv.Uv0 );
+	float2 uv1 = SoftRtUnpackHalf2( pUv.Uv1 );
+	float2 uv2 = SoftRtUnpackHalf2( pUv.Uv2 );
+
+	float3 n = cross( tri.AB, tri.AC );
+	float nLen = length( n );
+	if ( nLen < 1e-9 )
+		return false;
+	n /= nLen;
+
+	float3 dir = worldPos - camPos;
+	float dn = dot( dir, n );
+	if ( abs( dn ) < 1e-6 )
+		return false;
+	float t = dot( tri.A - camPos, n ) / dn;
+	float3 p = camPos + dir * t;
+
+	float3 w = p - tri.A;
+	float a00 = dot( tri.AB, tri.AB );
+	float a01 = dot( tri.AB, tri.AC );
+	float a11 = dot( tri.AC, tri.AC );
+	float b0 = dot( w, tri.AB );
+	float b1 = dot( w, tri.AC );
+	float det = a00 * a11 - a01 * a01;
+	if ( abs( det ) < 1e-12 )
+		return false;
+	float bx = ( b0 * a11 - b1 * a01 ) / det;
+	float by = ( a00 * b1 - a01 * b0 ) / det;
+	if ( bx < -0.06 || by < -0.06 || bx + by > 1.06 || !all( isfinite( bx.xx + by.xx ) ) )
+		return false;
+
+	uv = uv0 + ( uv1 - uv0 ) * bx + ( uv2 - uv0 ) * by;
+
+	float2 dU1 = uv1 - uv0;
+	float2 dU2 = uv2 - uv0;
+	float uvDet = dU1.x * dU2.y - dU2.x * dU1.y;
+	if ( abs( uvDet ) < 1e-12 )
+		return false;
+	rawT = ( tri.AB * dU2.y - tri.AC * dU1.y ) / uvDet;
+	rawB = ( tri.AC * dU1.x - tri.AB * dU2.x ) / uvDet;
+	return all( isfinite( uv ) );
+}
+
+// Parallax march (same math as SoftRtParallaxUv) that also exposes the raw world tangents so the
+// composite can convert the UV shift into a screen-space albedo displacement (visible POM).
+bool SoftRtParallaxUvWorld( uint slot, uint triIdx, float3 smoothN, float3 viewDirWs, float2 uv, float2 uvScale,
+	out float2 outUv, out float3 outRawT, out float3 outRawB )
+{
+	outUv = uv;
+	outRawT = 0.0;
+	outRawB = 0.0;
+	if ( ParallaxStrength <= 0.001 || !all( isfinite( uv ) ) )
+		return false;
+
+	float3 t, b;
+	if ( !SoftRtTangentBasis( triIdx, smoothN, t, b ) )
+		return false;
+
+	float3 vTs = float3( dot( viewDirWs, t ), -dot( viewDirWs, b ), dot( viewDirWs, smoothN ) );
+	vTs.z = abs( vTs.z );
+	if ( vTs.z < 0.10 )
+		return false;
+
+	BvhTriangle tri = g_BvhTriangles[triIdx];
+	BvhTriUv pUv = g_BvhTriUvs[triIdx];
+	float2 uv0 = SoftRtUnpackHalf2( pUv.Uv0 );
+	float2 uv1 = SoftRtUnpackHalf2( pUv.Uv1 );
+	float2 uv2 = SoftRtUnpackHalf2( pUv.Uv2 );
+	float2 dU1 = uv1 - uv0;
+	float2 dU2 = uv2 - uv0;
+	float uvDet = dU1.x * dU2.y - dU2.x * dU1.y;
+	if ( abs( uvDet ) < 1e-12 )
+		return false;
+	float3 rawT = ( tri.AB * dU2.y - tri.AC * dU1.y ) / uvDet;
+	float3 rawB = ( tri.AC * dU1.x - tri.AB * dU2.x ) / uvDet;
+	float worldPerUv = length( rawT );
+	if ( worldPerUv < 1e-4 || !isfinite( worldPerUv ) )
+		return false;
+	outRawT = rawT;
+	outRawB = rawB;
+
+	float h0 = g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, SoftRtAtlasUv( slot, uv * uvScale ), 0 ).b;
+	if ( h0 < 0.02 || h0 > 0.999 )
+		return false;
+
+	float depth = ( ParallaxStrength * 0.5 ) / worldPerUv;
+	float2 delta = ( vTs.xy / max( vTs.z, 0.10 ) ) * depth;
+
+	const int STEPS = 10;
+	float2 stepUv = delta / float( STEPS );
+	float2 curUv = uv + delta;
+	float curLayer = 1.0;
+	float stepL = 1.0 / float( STEPS );
+	[unroll]
+	for ( int i = 0; i < STEPS; i++ )
+	{
+		float h = g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, SoftRtAtlasUv( slot, curUv * uvScale ), 0 ).b;
+		if ( h >= curLayer )
+		{
+			float hPrev = g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, SoftRtAtlasUv( slot, ( curUv + stepUv ) * uvScale ), 0 ).b;
+			float after = h - curLayer;
+			float before = ( curLayer + stepL ) - hPrev;
+			float w = saturate( after / max( after + before, 1e-4 ) );
+			outUv = curUv + stepUv * w;
+			return true;
+		}
+		curLayer -= stepL;
+		curUv -= stepUv;
+	}
+	return false;
+}
+
+// Blend-aware tangent-space normal fetch for the composite (layer 0 + optional B/C/D blend layers,
+// matching the trace's SoftRtSampleLayeredMaterial normal path). bary is the triangle barycentric
+// (bx, by) from SoftRtTriUvFromWorld — needed to interpolate per-vertex blend weights.
+float3 SoftRtCompositeNormalTs( uint slot, uint triIdx, float2 bary, float2 uv )
+{
+	float4 lpA = SoftRtLayerParam( slot );
+	float2 aUvA = SoftRtAtlasUv( slot, uv * lpA.xy );
+	float3 normalTs = SoftRtDecodeHemiOct( g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, aUvA, 0 ).rg );
+
+	uint blN, blStride, tbN, tbStride;
+	g_BvhBlendLayers.GetDimensions( blN, blStride );
+	g_BvhTriBlends.GetDimensions( tbN, tbStride );
+	if ( slot < blN && triIdx < tbN )
+	{
+		float4 layers = g_BvhBlendLayers[slot];
+		if ( layers.y >= 0.0 || layers.z >= 0.0 || layers.w >= 0.0 )
+		{
+			BvhTriBlend tb = g_BvhTriBlends[triIdx];
+			float3 w0 = SoftRtUnpackRgb8( tb.B0 );
+			float3 w1 = SoftRtUnpackRgb8( tb.B1 );
+			float3 w2 = SoftRtUnpackRgb8( tb.B2 );
+			float3 bw = w0 * ( 1.0 - bary.x - bary.y ) + w1 * bary.x + w2 * bary.y;
+
+			[unroll]
+			for ( int li = 0; li < 3; li++ )
+			{
+				float bwv = li == 0 ? bw.x : ( li == 1 ? bw.y : bw.z );
+				float layv = li == 0 ? layers.y : ( li == 1 ? layers.z : layers.w );
+				if ( layv < 0.0 || bwv <= 0.004 )
+					continue;
+				uint sB = (uint)layv;
+				float4 lpB = SoftRtLayerParam( sB );
+				float2 aUvB = SoftRtAtlasUv( sB, uv * lpB.xy );
+				float4 pbrB = g_BvhPbrAtlas.SampleLevel( g_sBilinearClamp, aUvB, 0 );
+				float wt = lpB.w > 0.5 ? SoftRtBlendWeight( bwv, lpB.z, pbrB.b ) : saturate( bwv );
+				normalTs = lerp( normalTs, SoftRtDecodeHemiOct( g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, aUvB, 0 ).rg ), wt );
+			}
+		}
+	}
+	return normalTs;
+}
+
+// Identical depth-first BVH trace to bvh.slangh, also returning the reordered triangle index for post-traversal UV/PBR fetch.
+bool TraceBvhTextured( float3 vOrigin, float3 vDirection, float flMaxDistance, out Bvh::Hit hit, out uint outTriIdx )
+{
+	hit.Distance = flMaxDistance;
+	hit.Id = 0;
+	hit.Normal = float3( 0.0, 0.0, 0.0 );
+	hit.Barycentrics = float2( 0.0, 0.0 );
+	outTriIdx = 0;
+
+	if ( !all( isfinite( vOrigin ) ) || !all( isfinite( vDirection ) ) )
+		return false;
+
+	const float3 vInverse = 1.0 / vDirection;
+	bool bFound = false;
+	bool bFacing = false;
+
+	uint nNodes, nStride;
+	g_BvhNodes.GetDimensions( nNodes, nStride );
+
+	int i = 0;
+	while ( i < (int)nNodes )
+	{
+		const BvhNode node = g_BvhNodes[i];
+		const float3 t0 = ( node.Mins - vOrigin ) * vInverse;
+		const float3 t1 = ( node.Maxs - vOrigin ) * vInverse;
+		const float3 lo = min( t0, t1 );
+		const float3 hi = max( t0, t1 );
+		const float flNear = max( max( lo.x, lo.y ), lo.z );
+		const float flFar = min( min( hi.x, hi.y ), hi.z );
+
+		if ( flNear > flFar || flFar < 0.0 || flNear > hit.Distance + BVH_TIE )
+		{
+			i = node.Skip;
+			continue;
+		}
+
+		if ( node.Leaf < 0 )
+		{
+			i++;
+			continue;
+		}
+
+		const int nEnd = ( node.Leaf >> 3 ) + ( node.Leaf & 7 );
+		for ( int t = node.Leaf >> 3; t < nEnd; t++ )
+		{
+			const BvhTriangle tri = g_BvhTriangles[t];
+			const float3 p = cross( vDirection, tri.AC );
+			const float flDeterminant = dot( tri.AB, p );
+			if ( abs( flDeterminant ) < 1e-12 )
+				continue;
+
+			const float3 s = vOrigin - tri.A;
+			const float u = dot( s, p ) / flDeterminant;
+			const float3 q = cross( s, tri.AB );
+			const float v = dot( vDirection, q ) / flDeterminant;
+			const float flDistance = dot( tri.AC, q ) / flDeterminant;
+
+			const bool bFront = flDeterminant > 0.0;
+			const float flLimit = ( !bFound || bFront == bFacing ) ? hit.Distance : hit.Distance + ( bFront ? BVH_TIE : -BVH_TIE );
+
+			if ( u < 0.0 || v < 0.0 || u + v > 1.0 || flDistance <= 0.0 || flDistance >= flLimit )
+				continue;
+
+			hit.Distance = flDistance;
+			hit.Id = tri.Id & 0x3FFFFFFFu;
+			hit.Normal = normalize( cross( tri.AB, tri.AC ) );
+			hit.Barycentrics = float2( u, v );
+			outTriIdx = (uint)t;
+			bFound = true;
+			bFacing = bFront;
+		}
+
+		i = node.Skip;
+	}
+
+	return bFound;
+}
+
+float2 SoftRtAtlasUv( uint slot, float2 uv )
+{
+	uint grid = max( 1u, (uint)BvhAtlasParams.x );
+	float tileSize = max( BvhAtlasParams.y, 4.0 );
+	float inner = tileSize - 2.0;
+	float tx = float( slot % grid );
+	float ty = float( slot / grid );
+	return ( float2( tx, ty ) * tileSize + 1.0 + frac( uv ) * inner ) * BvhAtlasParams.zw;
+}
+
+float4 SoftRtLayerParam( uint slot )
+{
+	uint n, stride;
+	g_BvhLayerParams.GetDimensions( n, stride );
+	return slot < n ? g_BvhLayerParams[slot] : float4( 1.0, 1.0, 0.5, 0.0 );
+}
+
+// Alpha-tested & non-solid-skipping BVH traversal:
+// - Opaque materials (alphaCutout == 0) pay zero UV/texture cost.
+// - Translucent/additive/overlay materials (alphaCutout < -0.5) are skipped cleanly.
+// - Alpha-tested foliage, hedges, grass, chainlink fences & iron gates (alphaCutout > 0) test g_BvhAtlas.a per hit!
+bool TraceBvhAlphaTested( float3 vOrigin, float3 vDirection, float flMaxDistance, out Bvh::Hit hit, out uint outTriIdx, bool bAnyHit = false )
+{
+	hit.Distance = flMaxDistance;
+	hit.Id = 0;
+	hit.Normal = float3( 0.0, 0.0, 0.0 );
+	hit.Barycentrics = float2( 0.0, 0.0 );
+	outTriIdx = 0;
+
+	if ( !all( isfinite( vOrigin ) ) || !all( isfinite( vDirection ) ) )
+		return false;
+
+	const float3 vInverse = 1.0 / vDirection;
+	bool bFound = false;
+	bool bFacing = false;
+
+	uint nNodes, nStride;
+	g_BvhNodes.GetDimensions( nNodes, nStride );
+	uint matN, matStride, uvN, uvStride;
+	g_BvhMaterials.GetDimensions( matN, matStride );
+	g_BvhTriUvs.GetDimensions( uvN, uvStride );
+	bool canAlpha = HasBvhAtlas != 0 && uvN > 0;
+
+	int i = 0;
+	while ( i < (int)nNodes )
+	{
+		const BvhNode node = g_BvhNodes[i];
+		const float3 t0 = ( node.Mins - vOrigin ) * vInverse;
+		const float3 t1 = ( node.Maxs - vOrigin ) * vInverse;
+		const float3 lo = min( t0, t1 );
+		const float3 hi = max( t0, t1 );
+		const float flNear = max( max( lo.x, lo.y ), lo.z );
+		const float flFar = min( min( hi.x, hi.y ), hi.z );
+
+		if ( flNear > flFar || flFar < 0.0 || flNear > hit.Distance + BVH_TIE )
+		{
+			i = node.Skip;
+			continue;
+		}
+
+		if ( node.Leaf < 0 )
+		{
+			i++;
+			continue;
+		}
+
+		const int nEnd = ( node.Leaf >> 3 ) + ( node.Leaf & 7 );
+		for ( int t = node.Leaf >> 3; t < nEnd; t++ )
+		{
+			const BvhTriangle tri = g_BvhTriangles[t];
+			const float3 p = cross( vDirection, tri.AC );
+			const float flDeterminant = dot( tri.AB, p );
+			if ( abs( flDeterminant ) < 1e-12 )
+				continue;
+
+			const float3 s = vOrigin - tri.A;
+			const float u = dot( s, p ) / flDeterminant;
+			const float3 q = cross( s, tri.AB );
+			const float v = dot( vDirection, q ) / flDeterminant;
+			const float flDistance = dot( tri.AC, q ) / flDeterminant;
+
+			const bool bFront = flDeterminant > 0.0;
+			const float flLimit = ( !bFound || bFront == bFacing ) ? hit.Distance : hit.Distance + ( bFront ? BVH_TIE : -BVH_TIE );
+
+			if ( u < 0.0 || v < 0.0 || u + v > 1.0 || flDistance <= 0.0 || flDistance >= flLimit )
+				continue;
+
+			uint matFlag = tri.Id >> 30;
+			if ( matFlag == 2u )
+				continue;
+
+			uint matId = tri.Id & 0x3FFFFFFFu;
+			if ( matFlag == 1u && canAlpha && (uint)t < uvN )
+			{
+				uint mIdx = matId * 2u + 1u;
+				float alphaCut = mIdx < matN ? g_BvhMaterials[mIdx].w : 0.0;
+				if ( alphaCut > 0.01 )
+				{
+					BvhTriUv packed = g_BvhTriUvs[(uint)t];
+					float2 uv0 = SoftRtUnpackHalf2( packed.Uv0 );
+					float2 uv1 = SoftRtUnpackHalf2( packed.Uv1 );
+					float2 uv2 = SoftRtUnpackHalf2( packed.Uv2 );
+					float2 uv = uv0 * ( 1.0 - u - v ) + uv1 * u + uv2 * v;
+					if ( all( isfinite( uv ) ) )
+					{
+						float4 lp = SoftRtLayerParam( matId );
+						float a = g_BvhAtlas.SampleLevel( g_sBilinearClamp, SoftRtAtlasUv( matId, uv * lp.xy ), 0 ).a;
+						if ( a < alphaCut )
+							continue;
+					}
+				}
+			}
+
+			hit.Distance = flDistance;
+			hit.Id = matId;
+			hit.Normal = normalize( cross( tri.AB, tri.AC ) );
+			hit.Barycentrics = float2( u, v );
+			outTriIdx = (uint)t;
+			bFound = true;
+			bFacing = bFront;
+
+			if ( bAnyHit )
+				return true;
+		}
+
+		i = node.Skip;
+	}
+
+	return bFound;
+}
+
+bool TraceBvhAnyHitAlpha( float3 vOrigin, float3 vDirection, float flMaxDistance )
+{
+	Bvh::Hit tmp;
+	uint tmpIdx;
+	return TraceBvhAlphaTested( vOrigin, vDirection, flMaxDistance, tmp, tmpIdx, true );
+}
+
+// Exact blendable.shader:ComputeBlendWeight height-blend transition.
+float SoftRtBlendWeight( float amount, float softness, float reveal )
+{
+	float s = clamp( softness, 0.1, 1.0 );
+	float scaled = amount * ( 1.0 + s * 2.0 ) - s;
+	return 1.0 - saturate( ( reveal - ( scaled - s ) ) / ( s * 2.0 ) );
+}
+
+void SoftRtFetchFallbackMaterial( uint matId, out float3 albedo, out float roughness, out float metallic, out float emissiveScale, out float emissiveMaskMode )
+{
+	uint n, stride;
+	g_BvhMaterials.GetDimensions( n, stride );
+	uint idx = matId * 2u;
+	if ( idx + 1u >= n )
+	{
+		albedo = float3( 0.30, 0.29, 0.27 );
+		roughness = 0.75;
+		metallic = 0.0;
+		emissiveScale = 0.0;
+		emissiveMaskMode = 0.0;
+		return;
+	}
+	float4 m0 = g_BvhMaterials[idx];
+	float4 m1 = g_BvhMaterials[idx + 1u];
+	albedo = max( m0.rgb, 0.01 );
+	roughness = clamp( m0.w, 0.04, 0.98 );
+	metallic = saturate( m1.x );
+	emissiveScale = max( m1.y, 0.0 );
+	emissiveMaskMode = m1.z;
+}
+
+bool SoftRtIsFoliage( uint matId )
+{
+	uint n, stride;
+	g_BvhMaterials.GetDimensions( n, stride );
+	uint idx = matId * 2u + 1u;
+	return idx < n && g_BvhMaterials[idx].z > 1.5;
+}
+
+// Full per-texel material evaluation across SoftRT_AlbedoAtlas + SoftRT_PbrAtlas + SoftRT_NormalAtlas + blendable A/B/C/D layers.
+void SoftRtSampleLayeredMaterial( uint matId, uint triIdx, float2 bary, bool useAlbedoAtlas, bool usePbrAtlas, out float3 outAlbedo, out float outRoughness, out float outMetallic, out float outAo, out float outEmissive, out float3 outNormalTs )
+{
+	SoftRtSampleLayeredMaterial( matId, triIdx, bary, useAlbedoAtlas, usePbrAtlas, float3( 0.0, 0.0, 1.0 ), 0.0, outAlbedo, outRoughness, outMetallic, outAo, outEmissive, outNormalTs );
+}
+
+// Extended variant with parallax: pass the smooth geometric normal, the view direction (surface ->
+// eye, zero for "no parallax"), and the ParallaxStrength attribute drives depth. Falls back to the
+// same math as the base variant when parallax is off or the height field is flat.
+void SoftRtSampleLayeredMaterial( uint matId, uint triIdx, float2 bary, bool useAlbedoAtlas, bool usePbrAtlas, float3 smoothN, float3 viewDirWs, out float3 outAlbedo, out float outRoughness, out float outMetallic, out float outAo, out float outEmissive, out float3 outNormalTs )
+{
+	float emissiveScale, emissiveMaskMode;
+	SoftRtFetchFallbackMaterial( matId, outAlbedo, outRoughness, outMetallic, emissiveScale, emissiveMaskMode );
+	outAo = 1.0;
+	outEmissive = emissiveMaskMode > 0.5 ? 0.0 : emissiveScale;
+	outNormalTs = float3( 0.0, 0.0, 1.0 );
+
+	bool canAlbedo = useAlbedoAtlas && HasBvhAtlas != 0;
+	bool canPbr = usePbrAtlas && HasBvhPbrAtlas != 0;
+	bool canNormal = useAlbedoAtlas && HasBvhNormalAtlas != 0;
+	if ( !canAlbedo && !canPbr && !canNormal )
+		return;
+
+	uint uvN, uvStride;
+	g_BvhTriUvs.GetDimensions( uvN, uvStride );
+	if ( triIdx >= uvN )
+		return;
+
+	BvhTriUv packed = g_BvhTriUvs[triIdx];
+	float2 uv0 = SoftRtUnpackHalf2( packed.Uv0 );
+	float2 uv1 = SoftRtUnpackHalf2( packed.Uv1 );
+	float2 uv2 = SoftRtUnpackHalf2( packed.Uv2 );
+	float2 uv = uv0 * ( 1.0 - bary.x - bary.y ) + uv1 * bary.x + uv2 * bary.y;
+	if ( !all( isfinite( uv ) ) )
+		return;
+
+	// Parallax shift (primary/reflection hits only — call sites that pass a real view direction).
+	if ( ParallaxStrength > 0.001 && canNormal && dot( viewDirWs, viewDirWs ) > 0.5 )
+	{
+		float2 pUv;
+		if ( SoftRtParallaxUv( matId, triIdx, smoothN, normalize( viewDirWs ), uv, SoftRtLayerParam( matId ).xy, pUv ) )
+			uv = pUv;
+	}
+
+	float4 lpA = SoftRtLayerParam( matId );
+	float2 uvA = uv * lpA.xy;
+	float2 aUvA = SoftRtAtlasUv( matId, uvA );
+
+	float3 srgb = canAlbedo ? g_BvhAtlas.SampleLevel( g_sBilinearClamp, aUvA, 0 ).rgb : 0.0;
+	float4 pbr = canPbr ? g_BvhPbrAtlas.SampleLevel( g_sBilinearClamp, aUvA, 0 ) : float4( outRoughness, outMetallic, 1.0, 0.0 );
+	float3 normalTs = canNormal ? SoftRtDecodeHemiOct( g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, aUvA, 0 ).rg ) : float3( 0.0, 0.0, 1.0 );
+	bool isBlendable = lpA.w > 0.5;
+
+	uint blN, blStride, tbN, tbStride;
+	g_BvhBlendLayers.GetDimensions( blN, blStride );
+	g_BvhTriBlends.GetDimensions( tbN, tbStride );
+	if ( matId < blN && triIdx < tbN )
+	{
+		float4 layers = g_BvhBlendLayers[matId];
+		if ( layers.y >= 0.0 || layers.z >= 0.0 || layers.w >= 0.0 )
+		{
+			isBlendable = true;
+			BvhTriBlend tb = g_BvhTriBlends[triIdx];
+			float3 w0 = SoftRtUnpackRgb8( tb.B0 );
+			float3 w1 = SoftRtUnpackRgb8( tb.B1 );
+			float3 w2 = SoftRtUnpackRgb8( tb.B2 );
+			float3 bw = w0 * ( 1.0 - bary.x - bary.y ) + w1 * bary.x + w2 * bary.y;
+
+			if ( layers.y >= 0.0 && bw.x > 0.004 )
+			{
+				uint sB = (uint)layers.y;
+				float4 lpB = SoftRtLayerParam( sB );
+				float2 aUvB = SoftRtAtlasUv( sB, uv * lpB.xy );
+				float4 pbrB = canPbr ? g_BvhPbrAtlas.SampleLevel( g_sBilinearClamp, aUvB, 0 ) : pbr;
+				float wt = ( canPbr && lpB.w > 0.5 ) ? SoftRtBlendWeight( bw.x, lpB.z, pbrB.b ) : saturate( bw.x );
+				if ( canAlbedo ) srgb = lerp( srgb, g_BvhAtlas.SampleLevel( g_sBilinearClamp, aUvB, 0 ).rgb, wt );
+				if ( canPbr ) pbr = lerp( pbr, pbrB, wt );
+				if ( canNormal ) normalTs = lerp( normalTs, SoftRtDecodeHemiOct( g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, aUvB, 0 ).rg ), wt );
+			}
+			if ( layers.z >= 0.0 && bw.y > 0.004 )
+			{
+				uint sC = (uint)layers.z;
+				float4 lpC = SoftRtLayerParam( sC );
+				float2 aUvC = SoftRtAtlasUv( sC, uv * lpC.xy );
+				float4 pbrC = canPbr ? g_BvhPbrAtlas.SampleLevel( g_sBilinearClamp, aUvC, 0 ) : pbr;
+				float wt = ( canPbr && lpC.w > 0.5 ) ? SoftRtBlendWeight( bw.y, lpC.z, pbrC.b ) : saturate( bw.y );
+				if ( canAlbedo ) srgb = lerp( srgb, g_BvhAtlas.SampleLevel( g_sBilinearClamp, aUvC, 0 ).rgb, wt );
+				if ( canPbr ) pbr = lerp( pbr, pbrC, wt );
+				if ( canNormal ) normalTs = lerp( normalTs, SoftRtDecodeHemiOct( g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, aUvC, 0 ).rg ), wt );
+			}
+			if ( layers.w >= 0.0 && bw.z > 0.004 )
+			{
+				uint sD = (uint)layers.w;
+				float4 lpD = SoftRtLayerParam( sD );
+				float2 aUvD = SoftRtAtlasUv( sD, uv * lpD.xy );
+				float4 pbrD = canPbr ? g_BvhPbrAtlas.SampleLevel( g_sBilinearClamp, aUvD, 0 ) : pbr;
+				float wt = ( canPbr && lpD.w > 0.5 ) ? SoftRtBlendWeight( bw.z, lpD.z, pbrD.b ) : saturate( bw.z );
+				if ( canAlbedo ) srgb = lerp( srgb, g_BvhAtlas.SampleLevel( g_sBilinearClamp, aUvD, 0 ).rgb, wt );
+				if ( canPbr ) pbr = lerp( pbr, pbrD, wt );
+				if ( canNormal ) normalTs = lerp( normalTs, SoftRtDecodeHemiOct( g_BvhNormalAtlas.SampleLevel( g_sBilinearClamp, aUvD, 0 ).rg ), wt );
+			}
+		}
+	}
+
+	if ( canAlbedo )
+		outAlbedo = max( SoftRtSrgbToLinearVec( srgb ), 0.03 );
+
+	if ( canNormal )
+	{
+		float nLen = length( normalTs );
+		outNormalTs = ( nLen > 0.001 && isfinite( nLen ) ) ? normalTs / nLen : float3( 0.0, 0.0, 1.0 );
+	}
+
+	if ( canPbr )
+	{
+		outRoughness = clamp( pbr.r, 0.04, 0.98 );
+		outMetallic = saturate( pbr.g );
+		outAo = isBlendable ? 1.0 : saturate( pbr.b );
+		outEmissive = ( emissiveMaskMode > 0.5 && emissiveMaskMode < 1.5 ) ? ( emissiveScale * pbr.a ) : ( emissiveMaskMode > 1.5 ? 0.0 : emissiveScale );
+	}
+}
+
+#endif

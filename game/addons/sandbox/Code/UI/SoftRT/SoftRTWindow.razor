@@ -1,0 +1,267 @@
+@using Sandbox
+@using Sandbox.UI
+@inherits PanelComponent
+@namespace Sandbox
+
+<root class="srt-root @(IsOpen ? "open" : "closed") @(_collapsed ? "collapsed" : "")" @onmouseup=@EndDrag>
+	@if ( IsOpen && Effect is { } fx )
+	{
+		<div class="srt-window" @ref=_windowPanel style=@WindowPositionStyle @onmousedown=@StopProp>
+			<div class="srt-header" @onmousedown=@BeginDrag>
+				<div class="srt-title">
+					<span class="srt-dot @StatusClass"></span>
+					<IconPanel Text="flare" />
+					<label>SoftRT</label>
+				</div>
+				<div class="srt-header-actions" @onmousedown=@StopProp>
+					<SwitchControl Value=@EffectEnabled OnValueChanged=@SetEffectEnabled Tooltip="Enable / disable SoftRT" />
+					<UIButton Icon="restart_alt" Tooltip="Reset all defaults" @onclick=@OnReset />
+					<UIButton Icon=@(_collapsed ? "expand_more" : "expand_less") Tooltip=@(_collapsed ? "Expand" : "Collapse") @onclick=@ToggleCollapse />
+					<UIButton Icon="close" Tooltip="Close (')" @onclick=@(() => IsOpen = false) />
+				</div>
+			</div>
+
+			@if ( !_collapsed )
+			{
+				<div class="srt-tabs">
+					@foreach ( var tab in Tabs )
+					{
+						<div class="srt-tab @(tab.Id == _page ? "active" : "")" @onclick=@(() => _page = tab.Id)>
+							<IconPanel Text=@tab.Icon />
+							<label>@tab.Name</label>
+						</div>
+					}
+				</div>
+
+				<UISettingsPane Revision=@SettingsRevision>
+					<Body>
+						<UISheet @key=@_page Target=@fx PropertyFilter=@FilterForPage />
+					</Body>
+				</UISettingsPane>
+
+				<div class="srt-footer">
+					<label class="srt-stat">@FooterSummary</label>
+					<label class="srt-hint">' close</label>
+				</div>
+			}
+		</div>
+	}
+</root>
+
+@code
+{
+	enum Page { Look, GiAo, Materials, Perf }
+
+	static readonly (Page Id, string Icon, string Name)[] Tabs =
+	[
+		(Page.Look, "wb_sunny", "Look"),
+		(Page.GiAo, "blur_on", "GI & AO"),
+		(Page.Materials, "layers", "Materials"),
+		(Page.Perf, "speed", "Perf")
+	];
+
+	static readonly HashSet<string> LookProps = new( StringComparer.Ordinal )
+	{
+		nameof( SoftRT.OverrideLighting ),
+		nameof( SoftRT.ViewMode ),
+		nameof( SoftRT.QualityPreset ),
+		nameof( SoftRT.TimeOfDay ),
+		nameof( SoftRT.Exposure ),
+		nameof( SoftRT.FollowSceneSun ),
+		nameof( SoftRT.SunElevation ),
+		nameof( SoftRT.SunAzimuth ),
+		nameof( SoftRT.SunColor ),
+		nameof( SoftRT.SunIntensity ),
+		nameof( SoftRT.SunRadius ),
+		nameof( SoftRT.ContactHardening )
+	};
+
+	static readonly HashSet<string> GiAoProps = new( StringComparer.Ordinal )
+	{
+		nameof( SoftRT.GiBounces ),
+		nameof( SoftRT.GiIntensity ),
+		nameof( SoftRT.GiMaxDist ),
+		nameof( SoftRT.AmbientStrength ),
+		nameof( SoftRT.EnableReSTIR ),
+		nameof( SoftRT.MaxTemporalM ),
+		nameof( SoftRT.SpatialSamples ),
+		nameof( SoftRT.SpatialRadius ),
+		nameof( SoftRT.SpatialVisibilityCheck ),
+		nameof( SoftRT.GiRays ),
+		nameof( SoftRT.EnableRTAO ),
+		nameof( SoftRT.AoStrength ),
+		nameof( SoftRT.AoRadius ),
+		nameof( SoftRT.AoRays )
+	};
+
+	static readonly HashSet<string> MaterialProps = new( StringComparer.Ordinal )
+	{
+		nameof( SoftRT.EnablePbrMaterials ),
+		nameof( SoftRT.NormalStrength ),
+		nameof( SoftRT.ParallaxStrength ),
+		nameof( SoftRT.RoughnessScale ),
+		nameof( SoftRT.SpecularStrength ),
+		nameof( SoftRT.EnableSSS ),
+		nameof( SoftRT.SssStrength ),
+		nameof( SoftRT.EnableHybridSsr ),
+		nameof( SoftRT.EnableTexturedRefl ),
+		nameof( SoftRT.EnableEntityReflections ),
+		nameof( SoftRT.EnableGlassReflections ),
+		nameof( SoftRT.GlassReflectivity ),
+		nameof( SoftRT.ReflectionStrength ),
+		nameof( SoftRT.RoughnessCutoff ),
+		nameof( SoftRT.ForceGloss )
+	};
+
+	static readonly HashSet<string> PerfProps = new( StringComparer.Ordinal )
+	{
+		nameof( SoftRT.ResolutionScale ),
+		nameof( SoftRT.EnableDynamicLights ),
+		nameof( SoftRT.DynamicLightScale ),
+		nameof( SoftRT.ViewmodelLighting ),
+		nameof( SoftRT.EnablePlayerShadow ),
+		nameof( SoftRT.EnableDynamicShadows ),
+		nameof( SoftRT.Denoise ),
+		nameof( SoftRT.DenoiseStrength ),
+		nameof( SoftRT.TemporalAccumulation ),
+		nameof( SoftRT.TemporalAlpha ),
+		nameof( SoftRT.AnimateJitter ),
+		nameof( SoftRT.MaxBounceLuminance )
+	};
+
+	SoftRTSystem System => Scene?.GetSystem<SoftRTSystem>();
+	SoftRT Effect => System?.Effect;
+	bool EffectEnabled => System?.IsEffectEnabled ?? false;
+
+	public bool IsOpen
+	{
+		get => _isOpen;
+		set
+		{
+			if ( _isOpen == value ) return;
+			_isOpen = value;
+			if ( !value )
+			{
+				_dragging = false;
+				Popup.CloseAll();
+				Sandbox.UI.InputFocus.Clear();
+			}
+		}
+	}
+
+	bool _isOpen;
+	bool _collapsed;
+	Page _page = Page.Look;
+	Panel _windowPanel;
+
+	bool _dragging;
+	Vector2 _dragStartMouse;
+	Vector2 _dragStartPos;
+	Vector2? _customPos;
+
+	string StatusClass => !EffectEnabled ? "off" : (Effect?.IsBvhReady == true ? "ready" : "loading");
+
+	string WindowPositionStyle
+	{
+		get
+		{
+			if ( _customPos is not Vector2 p ) return "";
+			return $"left: {p.x:F0}px; top: {p.y:F0}px; right: auto;";
+		}
+	}
+
+	string FooterSummary
+	{
+		get
+		{
+			if ( Effect is not { } fx ) return "Unavailable";
+			if ( !EffectEnabled ) return "Disabled";
+			if ( fx.IsBvhLoading ) return "Building BVH...";
+			if ( !fx.IsBvhReady ) return "Waiting for map...";
+			return $"{fx.TimeOfDay} · {fx.GiBounces} bounce{(fx.GiBounces == 1 ? "" : "s")} · {fx.ResolutionScale * 100f:F0}%";
+		}
+	}
+
+	int SettingsRevision => Effect is not { } fx
+		? 0
+		: HashCode.Combine( _page, fx.QualityPreset, fx.TimeOfDay, fx.GiBounces, fx.ViewMode, fx.ResolutionScale, fx.OverrideLighting, EffectEnabled );
+
+	protected override void OnTreeFirstBuilt()
+	{
+		base.OnTreeFirstBuilt();
+		var root = Panel.FindRootPanel();
+		root?.StyleSheet.Load( "/UI/Tooltip.scss" );
+		root?.StyleSheet.Load( "/UI/ContextMenu.scss" );
+		root?.StyleSheet.Load( "/UI/Widgets/Dropdown.scss" );
+	}
+
+	protected override void OnUpdate()
+	{
+		base.OnUpdate();
+
+		if ( _dragging && _windowPanel.IsValid() && Panel.IsValid() )
+		{
+			var scale = MathF.Max( Panel.ScaleFromScreen, 0.01f );
+			var delta = (Mouse.Position - _dragStartMouse) * scale;
+			var maxX = MathF.Max( 16f, (Panel.Box.Rect.Width - _windowPanel.Box.Rect.Width) * scale - 8f );
+			var maxY = MathF.Max( 16f, (Panel.Box.Rect.Height - 44f) * scale - 8f );
+			_customPos = new Vector2(
+				Math.Clamp( _dragStartPos.x + delta.x, 8f, maxX ),
+				Math.Clamp( _dragStartPos.y + delta.y, 8f, maxY )
+			);
+		}
+	}
+
+	void BeginDrag( PanelEvent e )
+	{
+		if ( e is not MousePanelEvent me || me.MouseButton != MouseButtons.Left || !_windowPanel.IsValid() || !Panel.IsValid() ) return;
+		var scale = MathF.Max( Panel.ScaleFromScreen, 0.01f );
+		_dragStartMouse = Mouse.Position;
+		_dragStartPos = _customPos ?? new Vector2(
+			(_windowPanel.Box.Rect.Left - Panel.Box.Rect.Left) * scale,
+			(_windowPanel.Box.Rect.Top - Panel.Box.Rect.Top) * scale
+		);
+		_dragging = true;
+	}
+
+	void EndDrag( PanelEvent e )
+	{
+		if ( e is MousePanelEvent me && me.MouseButton == MouseButtons.Left )
+			_dragging = false;
+	}
+
+	static void StopProp( PanelEvent e ) => e.StopPropagation();
+
+	bool FilterForPage( SerializedProperty prop )
+	{
+		if ( !UISheet.PropertiesAndButtons( prop ) ) return false;
+		return _page switch
+		{
+			Page.Look => LookProps.Contains( prop.Name ),
+			Page.GiAo => GiAoProps.Contains( prop.Name ),
+			Page.Materials => MaterialProps.Contains( prop.Name ),
+			Page.Perf => PerfProps.Contains( prop.Name ),
+			_ => false
+		};
+	}
+
+	void SetEffectEnabled( bool enabled ) => System?.SetEffectEnabled( enabled );
+
+	void ToggleCollapse() => _collapsed = !_collapsed;
+
+	void OnReset() => Effect?.ResetDefaults();
+
+	protected override int BuildHash()
+	{
+		var fx = Effect;
+		return HashCode.Combine(
+			IsOpen,
+			_collapsed,
+			_page,
+			EffectEnabled,
+			fx?.IsBvhReady,
+			fx?.IsBvhLoading,
+			HashCode.Combine( fx?.TimeOfDay, fx?.GiBounces, fx?.ResolutionScale, fx?.QualityPreset, _customPos?.GetHashCode() ?? 0 )
+		);
+	}
+}

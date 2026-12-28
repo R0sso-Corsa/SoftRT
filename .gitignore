@@ -1,0 +1,9 @@
+# s&box compiled shader bytecode (rebuilt by build-content)
+*.shader_c
+
+# build output
+bin/
+obj/
+.vs/
+.idea/
+.DS_Store

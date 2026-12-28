@@ -1,0 +1,63 @@
+diff --git a/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.TextureReadback.cs b/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.TextureReadback.cs
+index 9764942cb..bc87620b0 100644
+--- a/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.TextureReadback.cs
++++ b/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.TextureReadback.cs
+@@ -70,6 +70,58 @@ internal sealed partial class BorealisVulkanRenderBackend
+ 		}
+ 	}
+ 
++	/// <summary>
++	/// Returns the compiled <see cref="Borealis.Source2.Materials.MaterialFile"/> cached in Borealis for a material
++	/// (including Workshop VPK materials where <c>Material.Load</c> returns <c>null</c>).
++	/// </summary>
++	internal Borealis.Source2.Materials.MaterialFile GetMaterialFile( string materialPath )
++	{
++		FromMain();
++		return services.LoadedMaterialFile( materialPath );
++	}
++
++	/// <summary>
++	/// Starts or returns a cached async read of a compiled <see cref="Borealis.Source2.Models.ModelFile"/> for
++	/// real-time textured dynamic entity &amp; player reflections (never blocks the main thread).
++	/// </summary>
++	internal Task<Borealis.Source2.Models.ModelFile> ReadModelAsync( string modelPath )
++	{
++		FromMain();
++		return string.IsNullOrEmpty( modelPath ) ? null : services.ReadModel( modelPath );
++	}
++
++	/// <summary>
++	/// Fast zero-readback lookup returning the first matching 2D color texture parameter name present in Borealis's
++	/// material cache (supports BC7, BC1, BC3, RGBA8, Workshop VPKs, layered/blend materials, etc.).
++	/// </summary>
++	internal string FindMaterialColorParameter( string materialPath, ReadOnlySpan<string> candidates )
++	{
++		FromMain();
++		if ( string.IsNullOrEmpty( materialPath ) ) return null;
++
++		for ( int i = 0; i < candidates.Length; i++ )
++		{
++			var name = candidates[i];
++			var raw = services.HoldMaterialTexture( materialPath, name, out var isHeld );
++			if ( raw is null ) continue;
++			try
++			{
++				if ( raw is Borealis.Backend.BackendTexture tex )
++				{
++					var info = gpu.InfoOf( tex.Handle );
++					if ( info.Dimension == TextureDimension.Texture2D && info.Samples <= 1 && info.Width > 0 && info.Height > 0 )
++						return name;
++				}
++			}
++			finally
++			{
++				if ( isHeld && raw is Borealis.Backend.BackendTexture bt )
++					services.ReleaseViewHold( bt );
++			}
++		}
++		return null;
++	}
++
+ 	/// <summary>
+ 	/// A box of a volume's mip from one copy of it. Reading a slice at a time copies the whole volume for each, which for a
+ 	/// big one is gigabytes of readback and a GPU wait apiece.

@@ -1,0 +1,12 @@
+diff --git a/engine/Sandbox.Engine/Scene/Components/Map/MapInstance.cs b/engine/Sandbox.Engine/Scene/Components/Map/MapInstance.cs
+index 05b909247..3a2823c80 100644
+--- a/engine/Sandbox.Engine/Scene/Components/Map/MapInstance.cs
++++ b/engine/Sandbox.Engine/Scene/Components/Map/MapInstance.cs
+@@ -731,6 +731,7 @@ file class MapComponentMapLoader( MapInstance map, Vector3 origin ) : SceneMapLo
+ 			var directional = go.Components.Create<DirectionalLight>();
+ 			var skyColor = kv.GetValue( "SkyColor", Color.White );
+ 			directional.SkyColor = (skyColor * kv.GetValue( "SkyIntensity", 1.0f )).WithAlpha( skyColor.a );
++			directional.SkyAmbientBounce = kv.GetValue( "skyambientbounce", directional.SkyAmbientBounce );
+ 
+ 			light = directional;
+ 		}

@@ -1,0 +1,18 @@
+diff --git a/engine/Sandbox.Engine/Scene/Components/Light/DirectionalLight.cs b/engine/Sandbox.Engine/Scene/Components/Light/DirectionalLight.cs
+index 2d1f570ff..c4c8a64be 100644
+--- a/engine/Sandbox.Engine/Scene/Components/Light/DirectionalLight.cs
++++ b/engine/Sandbox.Engine/Scene/Components/Light/DirectionalLight.cs
+@@ -20,6 +20,13 @@ public class DirectionalLight : Light
+ 	[Property]
+ 	public Color SkyColor { get; set; }
+ 
++	/// <summary>
++	/// Ambient bounce colour authored by a map's <c>light_environment</c> (<c>skyambientbounce</c>, sRGB).
++	/// Not used by the rasteriser; SoftRT's MapDefault rig reads it to match the map's baked sky ambient.
++	/// </summary>
++	[Hide]
++	public Color SkyAmbientBounce { get; set; } = new Color( 147.0f / 255.0f, 147.0f / 255.0f, 147.0f / 255.0f );
++
+ 	public class CascadeVisualizer
+ 	{
+ 		public Action Update;

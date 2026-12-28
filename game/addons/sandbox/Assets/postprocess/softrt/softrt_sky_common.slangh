@@ -1,0 +1,146 @@
+// SoftRT shared procedural atmospheric sky (Rayleigh/Mie gradient, sun/moon disk,
+// drifting soft value-noise clouds, and crisp night stars) used consistently by the
+// visible skybox override, reflections, and multi-bounce GI rays.
+
+#ifndef SOFTRT_SKY_COMMON_SLANGH
+#define SOFTRT_SKY_COMMON_SLANGH
+
+float SoftRtSkyHash21( float2 p )
+{
+	p = frac( p * float2( 123.34, 456.21 ) );
+	p += dot( p, p + 45.32 );
+	return frac( p.x * p.y );
+}
+
+float SoftRtSkyNoise( float2 p )
+{
+	float2 i = floor( p );
+	float2 f = frac( p );
+	float2 u = f * f * ( 3.0 - 2.0 * f );
+	float a = SoftRtSkyHash21( i );
+	float b = SoftRtSkyHash21( i + float2( 1.0, 0.0 ) );
+	float c = SoftRtSkyHash21( i + float2( 0.0, 1.0 ) );
+	float d = SoftRtSkyHash21( i + float2( 1.0, 1.0 ) );
+	return lerp( lerp( a, b, u.x ), lerp( c, d, u.x ), u.y );
+}
+
+float SoftRtSkyFbm( float2 p )
+{
+	float v = 0.0;
+	float a = 0.5;
+	float2x2 rot = float2x2( 0.80, -0.60, 0.60, 0.80 );
+	[unroll]
+	for ( int i = 0; i < 4; i++ )
+	{
+		v += a * SoftRtSkyNoise( p );
+		p = mul( rot, p ) * 2.05 + float2( 13.7, 7.3 );
+		a *= 0.5;
+	}
+	return v;
+}
+
+float3 SoftRtEvalProceduralSky(
+	float3 dir,
+	float3 sunDir,
+	float3 sunColor,
+	float3 skyZenith,
+	float3 skyHorizon,
+	float cloudiness,
+	float starStrength,
+	float skyTime,
+	bool includeDisk )
+{
+	float3 d = normalize( dir );
+	float3 s = normalize( sunDir );
+
+	float up = saturate( d.z );
+	float horizonBand = pow( 1.0 - up, 5.0 );
+	float3 sky = lerp( skyHorizon, skyZenith, pow( up, 0.52 ) );
+
+	// Subtle warm/cool Mie scattering glow around the sun/moon and along the horizon.
+	float sunCos = saturate( dot( d, s ) );
+	float miePower = cloudiness > 0.7 ? 6.0 : 12.0;
+	float mieStrength = cloudiness > 0.7 ? 0.14 : ( starStrength > 0.1 ? 0.18 : 0.32 );
+	sky += sunColor * ( pow( sunCos, miePower ) * mieStrength );
+
+	// Gentle atmospheric horizon haze lift so golden hour/sunset wrap cleanly across the dome.
+	if ( s.z < 0.35 && starStrength < 0.2 )
+	{
+		float lowSun = saturate( 1.0 - s.z / 0.35 );
+		sky = lerp( sky, skyHorizon * 1.15 + sunColor * 0.10, horizonBand * lowSun * 0.45 );
+	}
+
+	// Below-horizon ground bounce fade (visible in reflections looking past the horizon edge).
+	if ( d.z < 0.0 )
+	{
+		float down = saturate( -d.z * 3.0 );
+		sky = lerp( skyHorizon * 0.85, skyHorizon * 0.28, down );
+	}
+
+	// Crisp twinkling stars above the horizon during Night mode.
+	if ( starStrength > 0.01 && d.z > 0.01 )
+	{
+		float2 starUv = d.xy / max( d.z + 0.35, 0.15 ) * 210.0;
+		float2 cell = floor( starUv );
+		float2 f = frac( starUv ) - 0.5;
+		float rnd = SoftRtSkyHash21( cell );
+		if ( rnd > 0.992 )
+		{
+			float dist = length( f );
+			float twinkle = 0.72 + 0.28 * sin( skyTime * 1.8 + rnd * 91.0 );
+			float star = smoothstep( 0.26, 0.02, dist ) * twinkle * smoothstep( 0.01, 0.22, d.z );
+			float3 starCol = lerp( float3( 0.78, 0.86, 1.0 ), float3( 1.0, 0.92, 0.80 ), frac( rnd * 37.0 ) );
+			sky += starCol * ( star * starStrength * 2.2 );
+		}
+	}
+
+	// Solar or lunar disc.
+	if ( includeDisk && d.z > -0.02 )
+	{
+		float diskFade = smoothstep( -0.02, 0.03, d.z );
+		float overcastFade = saturate( 1.0 - cloudiness * 0.85 );
+		if ( starStrength > 0.1 )
+		{
+			// Crisp cool moon disc + soft halo.
+			float moon = smoothstep( 0.9991, 0.99955, sunCos ) * diskFade;
+			float moonHalo = pow( sunCos, 160.0 ) * 0.35 * diskFade;
+			sky += float3( 0.82, 0.88, 1.0 ) * ( moon * 2.8 + moonHalo ) * overcastFade;
+		}
+		else
+		{
+			float sunDisc = smoothstep( 0.99915, 0.9996, sunCos ) * diskFade;
+			float sunCorona = pow( sunCos, 96.0 ) * 0.85 * diskFade;
+			sky += sunColor * ( sunDisc * 4.5 + sunCorona * 0.55 ) * overcastFade;
+		}
+	}
+
+	// Drifting soft cloud deck projected onto a curved sky dome (zero seams, fades smoothly at horizon).
+	if ( cloudiness > 0.01 && d.z > 0.01 )
+	{
+		float domeScale = 1.0 / max( d.z + 0.18, 0.18 );
+		float2 cloudUv = d.xy * domeScale * 1.15 + float2( skyTime * 0.012, skyTime * 0.005 );
+		float n = SoftRtSkyFbm( cloudUv );
+		float cover = lerp( 0.66, 0.24, saturate( cloudiness ) );
+		float density = smoothstep( cover, min( cover + 0.34, 0.98 ), n );
+		float horizonFade = smoothstep( 0.01, 0.20, d.z );
+		density *= horizonFade * lerp( 0.72, 0.96, saturate( cloudiness ) );
+
+		// Simple directional sun/moon lighting across clouds (bright sunlit edges, cool shaded bases).
+		float nSun = SoftRtSkyFbm( cloudUv + s.xy * 0.09 );
+		float silver = saturate( ( n - nSun ) * 2.8 + 0.55 );
+		float3 cloudDark = lerp( skyZenith * 0.55, skyHorizon * 0.58, 0.45 );
+		float3 cloudBright = lerp( skyHorizon * 1.20, sunColor * 0.82, starStrength > 0.1 ? 0.35 : 0.65 );
+		if ( cloudiness > 0.7 )
+		{
+			cloudDark = lerp( skyZenith * 0.65, float3( 0.26, 0.29, 0.33 ), 0.55 );
+			cloudBright = lerp( skyHorizon * 0.92, float3( 0.62, 0.66, 0.72 ), 0.55 );
+		}
+		float3 cloudCol = lerp( cloudDark, cloudBright, silver );
+		cloudCol += sunColor * ( pow( sunCos, 10.0 ) * 0.28 * ( 1.0 - density * 0.55 ) );
+		sky = lerp( sky, cloudCol, density );
+	}
+
+	return max( sky, 0.0 );
+}
+
+#endif

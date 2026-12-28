@@ -1,0 +1,349 @@
+// SoftRT shared real-time dynamic reflection/shadow/AO helpers.
+// Included after softrt_bvh_common.slangh by trace and reflection compute shaders.
+
+#ifndef SOFTRT_DYN_COMMON_SLANGH
+#define SOFTRT_DYN_COMMON_SLANGH
+
+struct DynInstance
+{
+	float4 InvRow0;
+	float4 InvRow1;
+	float4 InvRow2;
+	float4 Meta; // x=nodeOffset, y=triOffset, z=nodeCount, w=1
+	float4 Tint; // rgb=linear tint, w=1
+	float4 WorldMin;
+	float4 WorldMax;
+};
+
+StructuredBuffer<BvhNode> g_DynSkinNodes < Attribute( "DynSkinNodes" ); >;
+StructuredBuffer<BvhTriangle> g_DynSkinTris < Attribute( "DynSkinTris" ); >;
+StructuredBuffer<BvhTriUv> g_DynSkinUvs < Attribute( "DynSkinUvs" ); >;
+StructuredBuffer<BvhNode> g_DynRigidNodes < Attribute( "DynRigidNodes" ); >;
+StructuredBuffer<BvhTriangle> g_DynRigidTris < Attribute( "DynRigidTris" ); >;
+StructuredBuffer<BvhTriUv> g_DynRigidUvs < Attribute( "DynRigidUvs" ); >;
+StructuredBuffer<DynInstance> g_DynInstances < Attribute( "DynInstances" ); >;
+StructuredBuffer<float4> g_DynMats < Attribute( "DynMats" ); >; // 3 float4s/mat: (rgb, alphaCut), (rough, metal, emissive, hasTex), (uvScaleX, uvScaleY, 0, 0)
+Texture2D<float4> g_DynAtlas < Attribute( "DynAtlas" ); >;
+float4 DynAtlasParams < Attribute( "DynAtlasParams" ); Default4( 16.0, 128.0, 1.0 / 2048.0, 1.0 / 2048.0 ); >;
+
+int HasDynScene < Attribute( "HasDynScene" ); Default( 0 ); >;
+int DynSkinNodeCount < Attribute( "DynSkinNodeCount" ); Default( 0 ); >;
+float4 DynSkinBoundsMin < Attribute( "DynSkinBoundsMin" ); Default4( 0.0, 0.0, 0.0, 0.0 ); >;
+float4 DynSkinBoundsMax < Attribute( "DynSkinBoundsMax" ); Default4( 0.0, 0.0, 0.0, 0.0 ); >;
+int DynInstanceCount < Attribute( "DynInstanceCount" ); Default( 0 ); >;
+int DynMatCount < Attribute( "DynMatCount" ); Default( 0 ); >;
+
+bool RayHitsAabb( float3 ro, float3 invD, float3 bMin, float3 bMax, float minT, float maxT )
+{
+	float3 t0 = ( bMin - ro ) * invD;
+	float3 t1 = ( bMax - ro ) * invD;
+	float3 lo = min( t0, t1 );
+	float3 hi = max( t0, t1 );
+	float flNear = max( max( lo.x, lo.y ), lo.z );
+	float flFar = min( min( hi.x, hi.y ), hi.z );
+	return flNear <= flFar && flFar >= minT && flNear <= maxT + BVH_TIE;
+}
+
+float2 DynAtlasUv( uint slot, float2 uv )
+{
+	uint grid = max( 1u, (uint)DynAtlasParams.x );
+	float tileSize = max( DynAtlasParams.y, 4.0 );
+	float inner = tileSize - 2.0;
+	float tx = float( slot % grid );
+	float ty = float( slot / grid );
+	return ( float2( tx, ty ) * tileSize + 1.0 + frac( uv ) * inner ) * DynAtlasParams.zw;
+}
+
+void SampleDynMaterial( uint matId, float2 bary, BvhTriUv packed, float3 tint, out float3 outAlbedo, out float outRough, out float outMetal, out float outEmissive )
+{
+	outAlbedo = float3( 0.38, 0.38, 0.38 ) * tint;
+	outRough = 0.65;
+	outMetal = 0.0;
+	outEmissive = 0.0;
+	if ( (int)matId >= DynMatCount )
+		return;
+
+	uint b = matId * 3u;
+	float4 m0 = g_DynMats[b + 0u];
+	float4 m1 = g_DynMats[b + 1u];
+	float4 m2 = g_DynMats[b + 2u];
+	outAlbedo = m0.rgb * tint;
+	outRough = clamp( m1.x, 0.08, 0.98 );
+	outMetal = saturate( m1.y );
+	outEmissive = max( m1.z, 0.0 );
+
+	if ( m1.w > 0.5 && EnableTexturedRefl != 0 )
+	{
+		float2 uv0 = SoftRtUnpackHalf2( packed.Uv0 );
+		float2 uv1 = SoftRtUnpackHalf2( packed.Uv1 );
+		float2 uv2 = SoftRtUnpackHalf2( packed.Uv2 );
+		float2 uv = uv0 * ( 1.0 - bary.x - bary.y ) + uv1 * bary.x + uv2 * bary.y;
+		if ( all( isfinite( uv ) ) )
+		{
+			float4 tex = g_DynAtlas.SampleLevel( g_sBilinearClamp, DynAtlasUv( matId, uv * m2.xy ), 0 );
+			outAlbedo = max( SoftRtSrgbToLinearVec( tex.rgb ), 0.02 ) * tint;
+			if ( m2.z > 0.5 )
+				outMetal = saturate( tex.a );
+		}
+	}
+}
+
+bool TraceDynBlas(
+	StructuredBuffer<BvhNode> nodes,
+	StructuredBuffer<BvhTriangle> tris,
+	StructuredBuffer<BvhTriUv> uvs,
+	int nodeOffset,
+	int triOffset,
+	int nodeCount,
+	float3 ro,
+	float3 rd,
+	float minT,
+	inout float bestT,
+	out uint outMatId,
+	out float3 outNormalLocal,
+	out float2 outBary,
+	out BvhTriUv outUv,
+	bool bAnyHit = false )
+{
+	outMatId = 0;
+	outNormalLocal = float3( 0.0, 0.0, 1.0 );
+	outBary = 0.0;
+	outUv = (BvhTriUv)0;
+
+	if ( nodeCount <= 0 || !all( isfinite( ro ) ) || !all( isfinite( rd ) ) )
+		return false;
+
+	float3 invD = 1.0 / rd;
+	bool found = false;
+	int i = 0;
+	while ( i < nodeCount )
+	{
+		BvhNode node = nodes[nodeOffset + i];
+		float3 t0 = ( node.Mins - ro ) * invD;
+		float3 t1 = ( node.Maxs - ro ) * invD;
+		float3 lo = min( t0, t1 );
+		float3 hi = max( t0, t1 );
+		float flNear = max( max( lo.x, lo.y ), lo.z );
+		float flFar = min( min( hi.x, hi.y ), hi.z );
+
+		if ( flNear > flFar || flFar < minT || flNear > bestT + BVH_TIE )
+		{
+			i = node.Skip;
+			continue;
+		}
+
+		if ( node.Leaf < 0 )
+		{
+			i++;
+			continue;
+		}
+
+		int nEnd = ( node.Leaf >> 3 ) + ( node.Leaf & 7 );
+		for ( int t = node.Leaf >> 3; t < nEnd; t++ )
+		{
+			BvhTriangle tri = tris[triOffset + t];
+			float3 p = cross( rd, tri.AC );
+			float det = dot( tri.AB, p );
+			if ( abs( det ) < 1e-12 )
+				continue;
+
+			float3 s = ro - tri.A;
+			float u = dot( s, p ) / det;
+			float3 q = cross( s, tri.AB );
+			float v = dot( rd, q ) / det;
+			float dist = dot( tri.AC, q ) / det;
+			if ( u < 0.0 || v < 0.0 || u + v > 1.0 || dist <= minT || dist >= bestT )
+				continue;
+
+			BvhTriUv packed = uvs[triOffset + t];
+			if ( (int)tri.Id < DynMatCount )
+			{
+				uint mb = tri.Id * 3u;
+				float alphaCut = g_DynMats[mb + 0u].w;
+				if ( alphaCut < -0.5 )
+					continue;
+				if ( alphaCut > 0.01 && g_DynMats[mb + 1u].w > 0.5 )
+				{
+					float2 uv0 = SoftRtUnpackHalf2( packed.Uv0 );
+					float2 uv1 = SoftRtUnpackHalf2( packed.Uv1 );
+					float2 uv2 = SoftRtUnpackHalf2( packed.Uv2 );
+					float2 uv = uv0 * ( 1.0 - u - v ) + uv1 * u + uv2 * v;
+					if ( all( isfinite( uv ) ) )
+					{
+						float2 sc = g_DynMats[mb + 2u].xy;
+						float a = g_DynAtlas.SampleLevel( g_sBilinearClamp, DynAtlasUv( tri.Id, uv * sc ), 0 ).a;
+						if ( a < alphaCut )
+							continue;
+					}
+				}
+			}
+
+			bestT = dist;
+			outMatId = tri.Id;
+			outNormalLocal = normalize( cross( tri.AB, tri.AC ) );
+			outBary = float2( u, v );
+			outUv = packed;
+			found = true;
+			if ( bAnyHit )
+				return true;
+		}
+		i = node.Skip;
+	}
+	return found;
+}
+
+bool ContainsLightHost( float3 bMin, float3 bMax, float3 lightPos )
+{
+	float3 ext = bMax - bMin;
+	if ( max( ext.x, max( ext.y, ext.z ) ) > 220.0 )
+		return false;
+	return all( lightPos >= bMin - 2.5 ) && all( lightPos <= bMax + 2.5 );
+}
+
+bool TraceDynAnyHitExcludeHost( float3 origin, float3 dir, float minT, float maxT, bool hasLightPos, float3 lightPos )
+{
+	if ( HasDynScene == 0 )
+		return false;
+
+	float3 invD = 1.0 / dir;
+	float bestT = maxT;
+	uint dMatId;
+	float3 dN;
+	float2 dBary;
+	BvhTriUv dUv;
+
+	if ( DynSkinNodeCount > 0 && RayHitsAabb( origin, invD, DynSkinBoundsMin.xyz, DynSkinBoundsMax.xyz, minT, bestT ) )
+	{
+		if ( TraceDynBlas( g_DynSkinNodes, g_DynSkinTris, g_DynSkinUvs, 0, 0, DynSkinNodeCount, origin, dir, minT, bestT, dMatId, dN, dBary, dUv, true ) )
+			return true;
+	}
+
+	int instCount = clamp( DynInstanceCount, 0, 64 );
+	[loop]
+	for ( int ii = 0; ii < instCount; ii++ )
+	{
+		DynInstance inst = g_DynInstances[ii];
+		if ( hasLightPos && ContainsLightHost( inst.WorldMin.xyz, inst.WorldMax.xyz, lightPos ) )
+			continue;
+		if ( !RayHitsAabb( origin, invD, inst.WorldMin.xyz, inst.WorldMax.xyz, minT, bestT ) )
+			continue;
+		float3 lo = float3(
+			dot( float4( origin, 1.0 ), inst.InvRow0 ),
+			dot( float4( origin, 1.0 ), inst.InvRow1 ),
+			dot( float4( origin, 1.0 ), inst.InvRow2 ) );
+		float3 ld = float3(
+			dot( dir, inst.InvRow0.xyz ),
+			dot( dir, inst.InvRow1.xyz ),
+			dot( dir, inst.InvRow2.xyz ) );
+		if ( TraceDynBlas( g_DynRigidNodes, g_DynRigidTris, g_DynRigidUvs, (int)inst.Meta.x, (int)inst.Meta.y, (int)inst.Meta.z, lo, ld, minT, bestT, dMatId, dN, dBary, dUv, true ) )
+			return true;
+	}
+
+	return false;
+}
+
+bool TraceDynAnyHit( float3 origin, float3 dir, float minT, float maxT )
+{
+	return TraceDynAnyHitExcludeHost( origin, dir, minT, maxT, false, 0.0 );
+}
+
+bool TraceDynClosestHit( float3 origin, float3 dir, float minT, inout float bestT, out uint outMatId, out float2 outBary, out BvhTriUv outUv, out float3 outTint, out bool outAllowMatOverride )
+{
+	outMatId = 0;
+	outBary = 0.0;
+	outUv = (BvhTriUv)0;
+	outTint = float3( 1.0, 1.0, 1.0 );
+	outAllowMatOverride = false;
+	if ( HasDynScene == 0 )
+		return false;
+
+	float3 invD = 1.0 / dir;
+	bool hitAny = false;
+	uint dMatId;
+	float3 dN;
+	float2 dBary;
+	BvhTriUv dUv;
+
+	if ( DynSkinNodeCount > 0 && RayHitsAabb( origin, invD, DynSkinBoundsMin.xyz, DynSkinBoundsMax.xyz, minT, bestT ) )
+	{
+		if ( TraceDynBlas( g_DynSkinNodes, g_DynSkinTris, g_DynSkinUvs, 0, 0, DynSkinNodeCount, origin, dir, minT, bestT, dMatId, dN, dBary, dUv, false ) )
+		{
+			hitAny = true;
+			outMatId = dMatId;
+			outBary = dBary;
+			outUv = dUv;
+			outTint = float3( 1.0, 1.0, 1.0 );
+			outAllowMatOverride = false; // Never stamp 3rd-person skin/clothes onto 1st-person viewmodel pixels!
+		}
+	}
+
+	int instCount = clamp( DynInstanceCount, 0, 64 );
+	[loop]
+	for ( int ii = 0; ii < instCount; ii++ )
+	{
+		DynInstance inst = g_DynInstances[ii];
+		if ( !RayHitsAabb( origin, invD, inst.WorldMin.xyz, inst.WorldMax.xyz, minT, bestT ) )
+			continue;
+		float3 lo = float3(
+			dot( float4( origin, 1.0 ), inst.InvRow0 ),
+			dot( float4( origin, 1.0 ), inst.InvRow1 ),
+			dot( float4( origin, 1.0 ), inst.InvRow2 ) );
+		float3 ld = float3(
+			dot( dir, inst.InvRow0.xyz ),
+			dot( dir, inst.InvRow1.xyz ),
+			dot( dir, inst.InvRow2.xyz ) );
+		if ( TraceDynBlas( g_DynRigidNodes, g_DynRigidTris, g_DynRigidUvs, (int)inst.Meta.x, (int)inst.Meta.y, (int)inst.Meta.z, lo, ld, minT, bestT, dMatId, dN, dBary, dUv, false ) )
+		{
+			hitAny = true;
+			outMatId = dMatId;
+			outBary = dBary;
+			outUv = dUv;
+			outTint = inst.Tint.rgb;
+			outAllowMatOverride = inst.Meta.w > 0.5;
+		}
+	}
+
+	return hitAny;
+}
+
+bool TraceDynClosestDist( float3 origin, float3 dir, float minT, inout float bestT )
+{
+	if ( HasDynScene == 0 )
+		return false;
+
+	float3 invD = 1.0 / dir;
+	bool hitAny = false;
+	uint dMatId;
+	float3 dN;
+	float2 dBary;
+	BvhTriUv dUv;
+
+	if ( DynSkinNodeCount > 0 && RayHitsAabb( origin, invD, DynSkinBoundsMin.xyz, DynSkinBoundsMax.xyz, minT, bestT ) )
+	{
+		if ( TraceDynBlas( g_DynSkinNodes, g_DynSkinTris, g_DynSkinUvs, 0, 0, DynSkinNodeCount, origin, dir, minT, bestT, dMatId, dN, dBary, dUv, false ) )
+			hitAny = true;
+	}
+
+	int instCount = clamp( DynInstanceCount, 0, 64 );
+	[loop]
+	for ( int ii = 0; ii < instCount; ii++ )
+	{
+		DynInstance inst = g_DynInstances[ii];
+		if ( !RayHitsAabb( origin, invD, inst.WorldMin.xyz, inst.WorldMax.xyz, minT, bestT ) )
+			continue;
+		float3 lo = float3(
+			dot( float4( origin, 1.0 ), inst.InvRow0 ),
+			dot( float4( origin, 1.0 ), inst.InvRow1 ),
+			dot( float4( origin, 1.0 ), inst.InvRow2 ) );
+		float3 ld = float3(
+			dot( dir, inst.InvRow0.xyz ),
+			dot( dir, inst.InvRow1.xyz ),
+			dot( dir, inst.InvRow2.xyz ) );
+		if ( TraceDynBlas( g_DynRigidNodes, g_DynRigidTris, g_DynRigidUvs, (int)inst.Meta.x, (int)inst.Meta.y, (int)inst.Meta.z, lo, ld, minT, bestT, dMatId, dN, dBary, dUv, false ) )
+			hitAny = true;
+	}
+
+	return hitAny;
+}
+
+#endif
