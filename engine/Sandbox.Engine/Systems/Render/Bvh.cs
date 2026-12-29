@@ -75,13 +75,17 @@ public sealed class Bvh : IDisposable
 		public uint N2;
 	}
 
-	const int LeafSize = 4;
+	const int LeafSize = 7;
 
-	readonly List<Node> nodes;
-	readonly Triangle[] triangles;
-	readonly TriUv[] triangleUvs;
-	readonly TriBlend[] triangleBlends;
-	readonly TriNormal[] triangleNormals;
+	readonly object cpuLock = new();
+	List<Node> nodes;
+	Triangle[] triangles;
+	TriUv[] triangleUvs;
+	TriBlend[] triangleBlends;
+	TriNormal[] triangleNormals;
+	int nodeCount;
+	int activeSaves;
+	bool uploaded;
 
 	GpuBuffer<Node> nodeBuffer;
 	GpuBuffer<Triangle> triangleBuffer;
@@ -124,6 +128,7 @@ public sealed class Bvh : IDisposable
 
 		var order = Enumerable.Range( 0, source.Length ).ToArray();
 		nodes = Build( boxes, centroids, order, 0, source.Length );
+		nodeCount = nodes.Count;
 
 		// Built as how many nodes each subtree is
 		var built = CollectionsMarshal.AsSpan( nodes );
@@ -266,6 +271,7 @@ public sealed class Bvh : IDisposable
 	Bvh( List<Node> nodes, Triangle[] triangles, TriUv[] triangleUvs, TriBlend[] triangleBlends, TriNormal[] triangleNormals )
 	{
 		this.nodes = nodes;
+		this.nodeCount = nodes.Count;
 		this.triangles = triangles;
 		this.triangleUvs = triangleUvs;
 		this.triangleBlends = triangleBlends;
@@ -359,7 +365,31 @@ public sealed class Bvh : IDisposable
 		return new Bvh( nodeList, tris, uvs, blends, normals );
 	}
 
-	internal int NodeCount => nodes.Count;
+	internal int NodeCount => nodeCount;
+
+	internal void BeginSave()
+	{
+		lock ( cpuLock ) activeSaves++;
+	}
+
+	internal void EndSave()
+	{
+		lock ( cpuLock )
+		{
+			activeSaves = Math.Max( 0, activeSaves - 1 );
+			if ( activeSaves == 0 && uploaded )
+				ReleaseCpuDataLocked();
+		}
+	}
+
+	void ReleaseCpuDataLocked()
+	{
+		nodes = null;
+		triangles = null;
+		triangleUvs = null;
+		triangleBlends = null;
+		triangleNormals = null;
+	}
 
 	/// <summary>
 	/// Packs 2 material traversal flags into the high bits (30..31) of each triangle's Id
@@ -367,6 +397,7 @@ public sealed class Bvh : IDisposable
 	/// </summary>
 	internal void PatchMaterialFlags( ReadOnlySpan<uint> flagsByMatId )
 	{
+		if ( triangles is null ) return;
 		for ( int i = 0; i < triangles.Length; i++ )
 		{
 			uint matId = triangles[i].Id & 0x3FFFFFFFu;
@@ -385,42 +416,66 @@ public sealed class Bvh : IDisposable
 	{
 		if ( nodeBuffer is not null ) return;
 
-		nodeBuffer = new GpuBuffer<Node>( nodes.Count, debugName: "BvhNodes" );
-		nodeBuffer.SetData( CollectionsMarshal.AsSpan( nodes ) );
+		List<Node> localNodes;
+		Triangle[] localTris;
+		TriUv[] localUvs;
+		TriBlend[] localBlends;
+		TriNormal[] localNormals;
+		lock ( cpuLock )
+		{
+			localNodes = nodes;
+			localTris = triangles;
+			localUvs = triangleUvs;
+			localBlends = triangleBlends;
+			localNormals = triangleNormals;
+		}
+		if ( localNodes is null ) return;
+
+		nodeBuffer = new GpuBuffer<Node>( Math.Max( 1, localNodes.Count ), debugName: "BvhNodes" );
+		if ( localNodes.Count > 0 )
+			nodeBuffer.SetData( CollectionsMarshal.AsSpan( localNodes ) );
 
 		// A buffer can't be empty
-		triangleBuffer = new GpuBuffer<Triangle>( Math.Max( 1, triangles.Length ), debugName: "BvhTriangles" );
-		if ( triangles.Length > 0 )
-			triangleBuffer.SetData( triangles.AsSpan() );
+		triangleBuffer = new GpuBuffer<Triangle>( Math.Max( 1, localTris?.Length ?? 0 ), debugName: "BvhTriangles" );
+		if ( localTris is { Length: > 0 } )
+			triangleBuffer.SetData( localTris.AsSpan() );
 
-		if ( triangleUvs is { Length: > 0 } )
+		if ( localUvs is { Length: > 0 } )
 		{
-			uvBuffer = new GpuBuffer<TriUv>( triangleUvs.Length, debugName: "BvhTriUvs" );
-			uvBuffer.SetData( triangleUvs.AsSpan() );
+			uvBuffer = new GpuBuffer<TriUv>( localUvs.Length, debugName: "BvhTriUvs" );
+			uvBuffer.SetData( localUvs.AsSpan() );
 		}
 		else
 		{
 			uvBuffer = new GpuBuffer<TriUv>( 1, debugName: "BvhTriUvs" );
 		}
 
-		if ( triangleBlends is { Length: > 0 } )
+		if ( localBlends is { Length: > 0 } )
 		{
-			blendBuffer = new GpuBuffer<TriBlend>( triangleBlends.Length, debugName: "BvhTriBlends" );
-			blendBuffer.SetData( triangleBlends.AsSpan() );
+			blendBuffer = new GpuBuffer<TriBlend>( localBlends.Length, debugName: "BvhTriBlends" );
+			blendBuffer.SetData( localBlends.AsSpan() );
 		}
 		else
 		{
 			blendBuffer = new GpuBuffer<TriBlend>( 1, debugName: "BvhTriBlends" );
 		}
 
-		if ( triangleNormals is { Length: > 0 } )
+		if ( localNormals is { Length: > 0 } )
 		{
-			normalBuffer = new GpuBuffer<TriNormal>( triangleNormals.Length, debugName: "BvhTriNormals" );
-			normalBuffer.SetData( triangleNormals.AsSpan() );
+			normalBuffer = new GpuBuffer<TriNormal>( localNormals.Length, debugName: "BvhTriNormals" );
+			normalBuffer.SetData( localNormals.AsSpan() );
 		}
 		else
 		{
 			normalBuffer = new GpuBuffer<TriNormal>( 1, debugName: "BvhTriNormals" );
+		}
+
+		// Drop hundreds of MB of dead CPU BVH arrays immediately once uploaded (and no async cache save is reading them).
+		lock ( cpuLock )
+		{
+			uploaded = true;
+			if ( activeSaves == 0 )
+				ReleaseCpuDataLocked();
 		}
 	}
 
@@ -436,6 +491,12 @@ public sealed class Bvh : IDisposable
 
 	public void Dispose()
 	{
+		lock ( cpuLock )
+		{
+			uploaded = true;
+			if ( activeSaves == 0 )
+				ReleaseCpuDataLocked();
+		}
 		nodeBuffer?.Dispose();
 		triangleBuffer?.Dispose();
 		uvBuffer?.Dispose();

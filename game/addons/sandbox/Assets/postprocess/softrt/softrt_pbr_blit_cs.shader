@@ -186,22 +186,28 @@ float4 SampleMip( Texture2D<float4> tex, float2 uv, int inner )
 		float2 nr = SampleMip( SrcNormal, uv, inner ).rg;
 		if ( all( isfinite( nr ) ) )
 			normalRg = saturate( nr );
-		// hemi-oct decode (matches SoftRtDecodeHemiOct) -> use Z as a fallback height proxy
+		// hemi-oct decode (matches SoftRtDecodeHemiOct) -> use contrast-expanded Z as a fallback height proxy
 		float dx = normalRg.x + normalRg.y - 1.00392163;
 		float dy = normalRg.x - normalRg.y;
 		float dz = saturate( 1.0 - abs( dx ) - abs( dy ) );
 		float invLen = 1.0 / sqrt( dx * dx + dy * dy + dz * dz + 1e-6 );
-		heightB = saturate( dz * invLen );
+		float nZ = saturate( dz * invLen );
+		heightB = saturate( 1.0 - ( 1.0 - nZ ) * 3.0 );
 	}
 	if ( ( srcMask & 32 ) != 0 )
 	{
 		// Real AO texture: a better coherent height field (grooves dark). Only for non-blendable packs
-		// where an AO texture is genuinely bound (blendable modes store blendMask instead).
-		if ( packMode == 0 || packMode == 1 || packMode == 4 )
+		// where a real (>4x4) AO texture is bound — skip 1x1 default white AO so it never overwrites dz!
+		if ( ( packMode == 0 || packMode == 1 || packMode == 4 ) && ( srcMask & 2 ) != 0 )
 		{
-			float aoH = SampleMip( SrcAo, uv, inner ).r;
-			if ( isfinite( aoH ) && ( srcMask & 2 ) != 0 ) // only when a normal map exists (else height stays 1.0 sentinel)
-				heightB = saturate( aoH );
+			uint aoW, aoH;
+			SrcAo.GetDimensions( aoW, aoH );
+			if ( aoW > 4u && aoH > 4u )
+			{
+				float aoHVal = SampleMip( SrcAo, uv, inner ).r;
+				if ( isfinite( aoHVal ) )
+					heightB = pow( saturate( aoHVal ), 2.2 );
+			}
 		}
 	}
 	DstNormalAtlas[uint2( (int)TileRect.x + (int)id.x, (int)TileRect.y + (int)id.y )] = float4( normalRg, heightB, 1.0 );

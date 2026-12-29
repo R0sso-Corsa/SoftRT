@@ -94,14 +94,18 @@ public sealed class SoftRTDynScene : IDisposable
 	}
 
 	const int AtlasGrid = 16;
-	const int AtlasTileSize = 128;
-	const int AtlasWidth = AtlasGrid * AtlasTileSize; // 2048
+	const int AtlasTileSize = 64;
+	const int AtlasWidth = AtlasGrid * AtlasTileSize; // 1024 (4 MB vs 16 MB)
 	const int MaxMats = AtlasGrid * AtlasGrid;        // 256
-	const int MaxInstances = 64;
+	const int MaxInstances = 192;
 	const int MaxSkinTris = 28000;
 	const int MaxSkinNodes = 56000;
-	const int MaxRigidTris = 160000;
-	const int MaxRigidNodes = 320000;
+	const int MaxRigidTris = 260000;
+	const int MaxRigidNodes = 520000;
+	const int InitSkinTris = 8192;
+	const int InitSkinNodes = 16384;
+	const int InitRigidTris = 16384;
+	const int InitRigidNodes = 32768;
 	const int MaxSkinRenderers = 16;
 
 	static readonly string[] ColorTextureNames =
@@ -164,6 +168,8 @@ public sealed class SoftRTDynScene : IDisposable
 	GpuBuffer<BvhUvGpu> _rigidUvBuf;
 	GpuBuffer<DynInstanceGpu> _instanceBuf;
 
+	int _skinNodeCap, _skinTriCap, _rigidNodeCap, _rigidTriCap;
+
 	int _lastSkinNodeCount;
 	Vector4 _skinBoundsMin, _skinBoundsMax;
 	int _lastInstanceCount;
@@ -182,13 +188,56 @@ public sealed class SoftRTDynScene : IDisposable
 			_atlasBlitCs ??= new ComputeShader( "postprocess/softrt/softrt_atlas_blit_cs" );
 		}
 		_matBuffer ??= new GpuBuffer<Vector4>( MaxMats * 3, debugName: "SoftRT_DynMats" );
-		_skinNodeBuf ??= new GpuBuffer<BvhNodeGpu>( MaxSkinNodes, debugName: "SoftRT_DynSkinNodes" );
-		_skinTriBuf ??= new GpuBuffer<BvhTriGpu>( MaxSkinTris, debugName: "SoftRT_DynSkinTris" );
-		_skinUvBuf ??= new GpuBuffer<BvhUvGpu>( MaxSkinTris, debugName: "SoftRT_DynSkinUvs" );
-		_rigidNodeBuf ??= new GpuBuffer<BvhNodeGpu>( MaxRigidNodes, debugName: "SoftRT_DynRigidNodes" );
-		_rigidTriBuf ??= new GpuBuffer<BvhTriGpu>( MaxRigidTris, debugName: "SoftRT_DynRigidTris" );
-		_rigidUvBuf ??= new GpuBuffer<BvhUvGpu>( MaxRigidTris, debugName: "SoftRT_DynRigidUvs" );
+		if ( _skinNodeBuf is null ) { _skinNodeCap = InitSkinNodes; _skinNodeBuf = new GpuBuffer<BvhNodeGpu>( _skinNodeCap, debugName: "SoftRT_DynSkinNodes" ); }
+		if ( _skinTriBuf is null ) { _skinTriCap = InitSkinTris; _skinTriBuf = new GpuBuffer<BvhTriGpu>( _skinTriCap, debugName: "SoftRT_DynSkinTris" ); }
+		_skinUvBuf ??= new GpuBuffer<BvhUvGpu>( _skinTriCap, debugName: "SoftRT_DynSkinUvs" );
+		if ( _rigidNodeBuf is null ) { _rigidNodeCap = InitRigidNodes; _rigidNodeBuf = new GpuBuffer<BvhNodeGpu>( _rigidNodeCap, debugName: "SoftRT_DynRigidNodes" ); }
+		if ( _rigidTriBuf is null ) { _rigidTriCap = InitRigidTris; _rigidTriBuf = new GpuBuffer<BvhTriGpu>( _rigidTriCap, debugName: "SoftRT_DynRigidTris" ); }
+		_rigidUvBuf ??= new GpuBuffer<BvhUvGpu>( _rigidTriCap, debugName: "SoftRT_DynRigidUvs" );
 		_instanceBuf ??= new GpuBuffer<DynInstanceGpu>( MaxInstances, debugName: "SoftRT_DynInstances" );
+	}
+
+	static int NextCap( int needed, int cur, int max )
+	{
+		int cap = Math.Max( cur, 1 );
+		while ( cap < needed && cap < max ) cap = Math.Min( cap * 2, max );
+		return cap;
+	}
+
+	void EnsureSkinCapacity( int nodeCount, int triCount )
+	{
+		if ( nodeCount > _skinNodeCap )
+		{
+			_skinNodeCap = NextCap( nodeCount, _skinNodeCap, MaxSkinNodes );
+			_skinNodeBuf?.Dispose();
+			_skinNodeBuf = new GpuBuffer<BvhNodeGpu>( _skinNodeCap, debugName: "SoftRT_DynSkinNodes" );
+		}
+		if ( triCount > _skinTriCap )
+		{
+			_skinTriCap = NextCap( triCount, _skinTriCap, MaxSkinTris );
+			_skinTriBuf?.Dispose();
+			_skinUvBuf?.Dispose();
+			_skinTriBuf = new GpuBuffer<BvhTriGpu>( _skinTriCap, debugName: "SoftRT_DynSkinTris" );
+			_skinUvBuf = new GpuBuffer<BvhUvGpu>( _skinTriCap, debugName: "SoftRT_DynSkinUvs" );
+		}
+	}
+
+	void EnsureRigidCapacity( int nodeCount, int triCount )
+	{
+		if ( nodeCount > _rigidNodeCap )
+		{
+			_rigidNodeCap = NextCap( nodeCount, _rigidNodeCap, MaxRigidNodes );
+			_rigidNodeBuf?.Dispose();
+			_rigidNodeBuf = new GpuBuffer<BvhNodeGpu>( _rigidNodeCap, debugName: "SoftRT_DynRigidNodes" );
+		}
+		if ( triCount > _rigidTriCap )
+		{
+			_rigidTriCap = NextCap( triCount, _rigidTriCap, MaxRigidTris );
+			_rigidTriBuf?.Dispose();
+			_rigidUvBuf?.Dispose();
+			_rigidTriBuf = new GpuBuffer<BvhTriGpu>( _rigidTriCap, debugName: "SoftRT_DynRigidTris" );
+			_rigidUvBuf = new GpuBuffer<BvhUvGpu>( _rigidTriCap, debugName: "SoftRT_DynRigidUvs" );
+		}
 	}
 
 	uint InternMaterial( string path, BorealisVulkanRenderBackend backend )
@@ -238,10 +287,27 @@ public sealed class SoftRTDynScene : IDisposable
 				var uv = ReadVec2( mf, "g_vTexCoordScale", Vector2.One );
 				uvScale = new Vector4( uv.x, uv.y, metalFromColorAlpha ? 1f : 0f, 0f );
 
-				if ( ReadInt( mf, "F_UNLIT", 0 ) != 0 || sh.Contains( "unlit" ) )
-					emissive = MathF.Max( emissive, 1.6f );
-				// Do NOT turn F_SELF_ILLUM into whole-material scalar emission because SoftRT_DynAtlas does not
-				// sample g_tSelfIllumMask — Borealis's ColorBuffer already renders masked glowing pixels HDR > 1.5.
+				// Do not leak name-heuristic emission (e.g. "fire" pipes) onto authored non-emissive materials.
+				emissive = 0.0f;
+				bool isUnlitOrEmissiveShader = ReadInt( mf, "F_UNLIT", 0 ) != 0
+					|| sh.Contains( "unlit" ) || sh.Contains( "emissive" );
+				bool hasEmMask = mf.Textures is not null && (
+					mf.Textures.ContainsKey( "g_tSelfIllumMask" )
+					|| mf.Textures.ContainsKey( "g_tEmission" )
+					|| mf.Textures.ContainsKey( "g_tEmissive" )
+					|| mf.Textures.ContainsKey( "g_tEmissionMap" )
+					|| mf.Textures.ContainsKey( "g_tEmissiveMap" )
+					|| mf.Textures.ContainsKey( "g_tSelfIllum" ) );
+				bool hasFullEmissive = isUnlitOrEmissiveShader
+					|| (!hasEmMask && (ReadInt( mf, "F_SELF_ILLUM", 0 ) != 0 || ReadInt( mf, "F_EMISSIVE", 0 ) != 0 || ReadInt( mf, "F_EMISSION", 0 ) != 0));
+				if ( hasFullEmissive )
+				{
+					float siScale = Math.Clamp( ReadFloat( mf, "g_flSelfIllumScale", ReadFloat( mf, "g_flEmissionPower", ReadFloat( mf, "g_flEmissionStrength", ReadFloat( mf, "g_flEmissionEnergy", 1.0f ) ) ) ), 0f, 16f );
+					float siBright = Math.Clamp( ReadFloat( mf, "g_flSelfIllumBrightness", 0.0f ), -4f, 4f );
+					emissive = Math.Clamp( MathF.Max( isUnlitOrEmissiveShader ? 1.6f : 1.0f, MathF.Pow( 2f, siBright ) * siScale ), 0.1f, 6.0f );
+				}
+				// Masked F_SELF_ILLUM / g_tEmission workshop props & weapons emit per-pixel via softrt_emissive_extract_cs
+				// directly from ColorBuffer so dark metal housings never turn into whole-body glowing bulbs!
 			}
 		}
 
@@ -343,7 +409,7 @@ public sealed class SoftRTDynScene : IDisposable
 			if ( !r.IsValid() || !r.Enabled || r.Model is null || r.Model.IsError ) continue;
 			if ( r.RenderType == ModelRenderer.ShadowRenderType.ShadowsOnly ) continue;
 			if ( r.GameObject.Tags.Has( "viewmodel" ) ) continue;
-			if ( SoftRTBvh.IsInSceneBvh( r ) ) continue; // already baked into the scene-built static BVH
+			if ( SoftRTBvh.IsInSceneBvh( r ) || SoftRTBvh.IsSceneObjectInBvh( r.SceneObject ) ) continue; // already baked into the static BVH
 			if ( r.GameObject.Components.GetInAncestorsOrSelf<CameraComponent>() is not null ) continue;
 
 			// Local player's non-skinned attached items (e.g., world-model held weapon) go into rigid TLAS;
@@ -365,7 +431,11 @@ public sealed class SoftRTDynScene : IDisposable
 
 			float dist = r.WorldPosition.Distance( camPos );
 			if ( dist > 5000f ) continue;
-			_rigidCands.Add( (dist, r) );
+			// Rank by angular importance (distance / bounding radius) so large shadow casters
+			// (doors, tables, chandeliers, benches) never get evicted by tiny silverware close to the eye.
+			float boundRad = MathF.Max( half.Length, 12.0f );
+			float sortKey = dist / boundRad;
+			_rigidCands.Add( (sortKey, r) );
 		}
 
 		if ( _otherSkinCands.Count > 0 )
@@ -454,6 +524,7 @@ public sealed class SoftRTDynScene : IDisposable
 				_lastSkinNodeCount = BuildFlatBvh( _skinTris, _skinUvs, _skinNodes );
 				_skinBoundsMin = new Vector4( _skinNodes[0].Mins.x - 1f, _skinNodes[0].Mins.y - 1f, _skinNodes[0].Mins.z - 1f, 0f );
 				_skinBoundsMax = new Vector4( _skinNodes[0].Maxs.x + 1f, _skinNodes[0].Maxs.y + 1f, _skinNodes[0].Maxs.z + 1f, 0f );
+				EnsureSkinCapacity( _skinNodes.Count, _skinTris.Count );
 				_skinNodeBuf.SetData( CollectionsMarshal.AsSpan( _skinNodes ) );
 				_skinTriBuf.SetData( CollectionsMarshal.AsSpan( _skinTris ) );
 				_skinUvBuf.SetData( CollectionsMarshal.AsSpan( _skinUvs ) );
@@ -514,6 +585,7 @@ public sealed class SoftRTDynScene : IDisposable
 		if ( _rigidDirty && _rigidNodes.Count > 0 )
 		{
 			_rigidDirty = false;
+			EnsureRigidCapacity( _rigidNodes.Count, _rigidTris.Count );
 			_rigidNodeBuf.SetData( CollectionsMarshal.AsSpan( _rigidNodes ) );
 			_rigidTriBuf.SetData( CollectionsMarshal.AsSpan( _rigidTris ) );
 			_rigidUvBuf.SetData( CollectionsMarshal.AsSpan( _rigidUvs ) );

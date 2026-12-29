@@ -1,7 +1,14 @@
-// SoftRT ReSTIR GI — Pass A (Candidate + Temporal Reservoir Reuse, half-res):
-// Generates 1 cosine-weighted hemisphere bounce sample per pixel (half the ray cost of GiRays=2),
-// merges with the reprojected previous-frame reservoir using Jacobian solid-angle correction,
-// and stores the temporal reservoir without feedback bias (spatial reuse runs separately).
+// SoftRT ReSTIR GI — Pass A (Candidate + Temporal Reservoir Reuse):
+// Generates 1 cosine-weighted hemisphere bounce sample per GI pixel, merges with the
+// reprojected previous-frame reservoir using Jacobian solid-angle correction, and stores the
+// temporal reservoir without feedback bias (spatial reuse runs separately).
+//
+// EXPERIMENTAL REWRITE: this pass now dispatches at the independent GI resolution
+// (GiResolutionScale, default quarter-res) instead of sharing the half-res trace resolution.
+// The half-res trace outputs (InNormal/InMat/InDirect) and the half-res normal history
+// (PrevNormal) are sampled through UV mapping, so this shader no longer assumes the dispatch
+// grid matches their dimensions. GI BVH rays drop 4x-16x; sun/shadow/reflection detail is
+// untouched at half-res; the SVGF denoiser + full-res composite reconstruct the surface.
 // HEADER: DevShader = true;
 // HEADER: Description = "SoftRT ReSTIR GI temporal reservoir";
 
@@ -18,16 +25,20 @@ Mode( Default );
 #include "softrt_sky_common.slangh"
 
 StructuredBuffer<float4> g_DynamicLights < Attribute( "DynamicLights" ); >;
+StructuredBuffer<float4> g_EmissiveLights < Attribute( "EmissiveLights" ); >;
+StructuredBuffer<float4> g_ParticleLights < Attribute( "ParticleLights" ); >;
+StructuredBuffer<float4> g_BeamSegments < Attribute( "BeamSegments" ); >;
+RWStructuredBuffer<uint> g_Sharc < Attribute( "SharcCache" ); >; // 65536 * 5 uints: key, rSum*256, gSum*256, bSum*256, count
 
-Texture2D<float4> InNormal < Attribute( "InNormal" ); >;
-Texture2D<float4> InMat < Attribute( "InMat" ); >;
-Texture2D<float4> InDirect < Attribute( "InDirect" ); >;
+Texture2D<float4> InNormal < Attribute( "InNormal" ); >;   // half-res (UV-sampled)
+Texture2D<float4> InMat < Attribute( "InMat" ); >;        // half-res (UV-sampled)
+Texture2D<float4> InDirect < Attribute( "InDirect" ); >;  // half-res (UV-sampled)
 
-Texture2D<float4> PrevNormal < Attribute( "PrevNormal" ); >;
-Texture2D<float4> PrevResPos < Attribute( "PrevResPos" ); >;   // xyz=hitPos (or sky dir), w=M
-Texture2D<float4> PrevResRad < Attribute( "PrevResRad" ); >;   // rgb=radiance, a=W
-Texture2D<float4> PrevResNorm < Attribute( "PrevResNorm" ); >; // xyz=hitNorm (or sky dir), w=isSky
-Texture2D<float4> PrevMoments < Attribute( "PrevMoments" ); >;
+Texture2D<float4> PrevNormal < Attribute( "PrevNormal" ); >;    // half-res (UV-sampled)
+Texture2D<float4> PrevResPos < Attribute( "PrevResPos" ); >;    // GI-res history (Load)
+Texture2D<float4> PrevResRad < Attribute( "PrevResRad" ); >;    // GI-res history (Load)
+Texture2D<float4> PrevResNorm < Attribute( "PrevResNorm" ); >;  // GI-res history (Load)
+Texture2D<float4> PrevMoments < Attribute( "PrevMoments" ); >;  // GI-res history (Load)
 
 RWTexture2D<float4> OutResPos < Attribute( "OutResPos" ); >;   // xyz=hitPos (or sky dir), w=M
 RWTexture2D<float4> OutResRad < Attribute( "OutResRad" ); >;   // rgb=radiance, a=W
@@ -48,9 +59,97 @@ float MaxBounceLuminance < Attribute( "MaxBounceLuminance" ); Default( 3.5 ); >;
 float FramePhase < Attribute( "FramePhase" ); Default( 0.0 ); >;
 int DynamicLightCount < Attribute( "DynamicLightCount" ); Default( 0 ); >;
 float DynamicLightScale < Attribute( "DynamicLightScale" ); Default( 1.0 ); >;
+int EnableEmissiveLights < Attribute( "EnableEmissiveLights" ); Default( 0 ); >;
+float EmissiveStrength < Attribute( "EmissiveStrength" ); Default( 1.0 ); >;
+int ParticleLightCount < Attribute( "ParticleLightCount" ); Default( 0 ); >;
+int BeamSegmentCount < Attribute( "BeamSegmentCount" ); Default( 0 ); >;
 int UseTemporal < Attribute( "UseTemporal" ); Default( 0 ); >;
 int MaxTemporalM < Attribute( "MaxTemporalM" ); Default( 20 ); >;
 int EnablePbrMaterials < Attribute( "EnablePbrMaterials" ); Default( 1 ); >;
+int SharcEnabled < Attribute( "SharcEnabled" ); Default( 1 ); >;
+int SharcEpoch < Attribute( "SharcEpoch" ); Default( 1 ); >;
+
+static const uint SHARC_SLOTS = 65536u;
+static const uint SHARC_MASK = 65535u;
+static const uint SHARC_STRIDE = 5u;
+
+uint SharcNormalOct( float3 n )
+{
+	float3 a = abs( n );
+	if ( a.x >= a.y && a.x >= a.z ) return n.x >= 0.0 ? 0u : 1u;
+	if ( a.y >= a.z ) return n.y >= 0.0 ? 2u : 3u;
+	return n.z >= 0.0 ? 4u : 5u;
+}
+
+void SharcAddress( float3 pos, float3 n, float camDist, out uint outSlot, out uint outKey )
+{
+	float lodF = floor( max( 0.0, log2( max( camDist / 384.0, 1.0 ) ) ) );
+	uint lod = min( (uint)lodF, 5u );
+	float cellSz = 28.0 * exp2( float( lod ) );
+	int3 c = int3( floor( pos / cellSz ) );
+	uint nOct = SharcNormalOct( n );
+	uint h = (uint)c.x * 73856093u ^ (uint)c.y * 19349663u ^ (uint)c.z * 83492791u ^ ( nOct * 2654435761u ) ^ ( lod * 40503u );
+	outSlot = h & SHARC_MASK;
+	uint epoch = (uint)( SharcEpoch & 0xFFFF );
+	uint k = ( h >> 16 ) ^ ( (uint)c.x * 131u + (uint)c.y * 977u + (uint)c.z * 3137u ) ^ ( epoch * 16777619u ) ^ ( nOct * 17u + lod * 53u );
+	outKey = k == 0u ? 1u : k;
+}
+
+bool SharcLookup( float3 pos, float3 n, float camDist, out float3 outIrrad, out uint outSlot, out uint outKey )
+{
+	outIrrad = 0.0;
+	SharcAddress( pos, n, camDist, outSlot, outKey );
+	if ( SharcEnabled == 0 )
+		return false;
+	uint b = outSlot * SHARC_STRIDE;
+	uint storedKey = g_Sharc[b];
+	if ( storedKey != outKey )
+		return false;
+	uint cnt = g_Sharc[b + 4u];
+	if ( cnt < 4u )
+		return false;
+	float inv = 1.0 / ( 256.0 * float( cnt ) );
+	outIrrad = float3( float( g_Sharc[b + 1u] ), float( g_Sharc[b + 2u] ), float( g_Sharc[b + 3u] ) ) * inv;
+	return true;
+}
+
+void SharcInsert( uint slot, uint key, float3 irrad, bool doRefresh )
+{
+	if ( SharcEnabled == 0 )
+		return;
+	float3 cl = clamp( irrad, 0.0, 12.0 );
+	uint rq = (uint)round( cl.r * 256.0 );
+	uint gq = (uint)round( cl.g * 256.0 );
+	uint bq = (uint)round( cl.b * 256.0 );
+	uint b = slot * SHARC_STRIDE;
+	uint oldKey = g_Sharc[b];
+	if ( oldKey != key )
+	{
+		uint prev;
+		InterlockedExchange( g_Sharc[b], key, prev );
+		g_Sharc[b + 1u] = rq;
+		g_Sharc[b + 2u] = gq;
+		g_Sharc[b + 3u] = bq;
+		g_Sharc[b + 4u] = 1u;
+		return;
+	}
+	uint cnt = g_Sharc[b + 4u];
+	if ( cnt < 48u )
+	{
+		InterlockedAdd( g_Sharc[b + 1u], rq );
+		InterlockedAdd( g_Sharc[b + 2u], gq );
+		InterlockedAdd( g_Sharc[b + 3u], bq );
+		InterlockedAdd( g_Sharc[b + 4u], 1u );
+	}
+	else if ( doRefresh )
+	{
+		// Exponential half-life refresh lets moving lights / doors propagate smoothly in ~2 updates.
+		g_Sharc[b + 1u] = ( g_Sharc[b + 1u] >> 1 ) + rq;
+		g_Sharc[b + 2u] = ( g_Sharc[b + 2u] >> 1 ) + gq;
+		g_Sharc[b + 3u] = ( g_Sharc[b + 3u] >> 1 ) + bq;
+		g_Sharc[b + 4u] = ( cnt >> 1 ) + 1u;
+	}
+}
 
 static const float SOFTRT_PI = 3.14159265;
 
@@ -100,13 +199,28 @@ void FetchMaterial( uint matId, out float3 albedo, out float emissive )
 	emissive = emissiveMaskMode > 0.5 ? 0.0 : emissiveScale;
 }
 
+// Pixel-local top-6 dynamic-light bounce for GI hit points. Traces static BVH occlusion
+// for every kept light (including baked lamps with fixture pull-back) so camera-order sorting
+// never swaps shadow slots and blocked lamps never leak through walls/ceilings.
 float3 EvalDynamicBounce( float3 pos, float3 origin, float3 normalWs )
 {
-	int count = clamp( DynamicLightCount, 0, 128 );
+	int count = clamp( DynamicLightCount, 0, 256 );
 	if ( count <= 0 )
 		return 0.0;
 
-	float3 accum = 0.0;
+	static const int MAX_SEL_BOUNCE = 4;
+	int topIdx[MAX_SEL_BOUNCE];
+	float topScore[MAX_SEL_BOUNCE];
+	[unroll]
+	for ( int k = 0; k < MAX_SEL_BOUNCE; k++ )
+	{
+		topIdx[k] = -1;
+		topScore[k] = 0.0;
+	}
+	int minSlot = 0;
+	float minScore = 0.0;
+	float maxScore = 0.0;
+
 	[loop]
 	for ( int i = 0; i < count; i++ )
 	{
@@ -118,7 +232,6 @@ float3 EvalDynamicBounce( float3 pos, float3 origin, float3 normalWs )
 
 		int flags = (int)( v1.w + 0.5 );
 		bool isSpot = ( flags & 1 ) != 0;
-		bool lightCastsShadows = ( flags & 2 ) != 0;
 
 		float3 toLight = v0.xyz - pos;
 		float dist = length( toLight );
@@ -145,17 +258,158 @@ float3 EvalDynamicBounce( float3 pos, float3 origin, float3 normalWs )
 			atten *= cone;
 		}
 
-		if ( max( v1.r, max( v1.g, v1.b ) ) * atten <= 0.001 )
+		float score = max( v1.r, max( v1.g, v1.b ) ) * atten * ndotl;
+		if ( score <= 0.001 )
 			continue;
 
-		if ( lightCastsShadows )
+		maxScore = max( maxScore, score );
+		if ( score > minScore )
 		{
-			float pull = min( 6.0, dist * 0.2 );
+			topIdx[minSlot] = i;
+			topScore[minSlot] = score;
+			minSlot = 0;
+			minScore = topScore[0];
+			[unroll]
+			for ( int k = 1; k < MAX_SEL_BOUNCE; k++ )
+			{
+				if ( topScore[k] < minScore )
+				{
+					minScore = topScore[k];
+					minSlot = k;
+				}
+			}
+		}
+	}
+
+	float3 accum = 0.0;
+	if ( maxScore > 0.0 )
+	{
+		float minKeepScore = max( 0.001, maxScore * 0.01 );
+		[loop]
+		for ( int s = 0; s < MAX_SEL_BOUNCE; s++ )
+		{
+			int li = topIdx[s];
+			if ( li < 0 || topScore[s] < minKeepScore )
+				continue;
+
+			int baseIdx = li * 4;
+			float4 v0 = g_DynamicLights[baseIdx + 0];
+			float4 v1 = g_DynamicLights[baseIdx + 1];
+			float4 v2 = g_DynamicLights[baseIdx + 2];
+			float4 v3 = g_DynamicLights[baseIdx + 3];
+
+			int flags = (int)( v1.w + 0.5 );
+			bool isSpot = ( flags & 1 ) != 0;
+			bool lightCastsShadows = ( flags & 2 ) != 0;
+
+			float3 toLight = v0.xyz - pos;
+			float dist = length( toLight );
+			float3 lDir = toLight / max( dist, 1e-4 );
+			float ndotl = saturate( dot( normalWs, lDir ) );
+			float distSq = max( dist * dist, 1.0 );
+			float atten0 = isSpot ? 0.0 : max( v2.x, 0.0 );
+			float denom = max( atten0 + dist * v3.z + distSq * v3.w, 1e-4 );
+			float atten = saturate( 1.0 / denom - v2.w );
+			if ( isSpot )
+			{
+				float cosAng = dot( -lDir, normalize( v2.xyz ) );
+				atten *= saturate( ( cosAng - v3.y ) / max( v3.x - v3.y, 0.005 ) );
+			}
+
+			float pull = lightCastsShadows ? min( 6.0, dist * 0.2 ) : min( 18.0, dist * 0.35 );
 			if ( TraceBvhAnyHitAlpha( origin, lDir, max( dist - pull, 0.5 ) ) )
 				continue;
-		}
 
-		accum += v1.rgb * ( atten * ndotl * DynamicLightScale );
+			accum += v1.rgb * ( atten * ndotl * DynamicLightScale );
+		}
+	}
+	if ( EnableEmissiveLights != 0 && EmissiveStrength > 0.001 )
+	{
+		uint emCount = min( (uint)max( g_EmissiveLights[32].x, 0.0 ), 16u );
+		[loop]
+		for ( uint ei = 0u; ei < emCount; ei++ )
+		{
+			float4 p0 = g_EmissiveLights[ei * 2u + 0u];
+			float4 r0 = g_EmissiveLights[ei * 2u + 1u];
+			bool isVmEm = r0.w > 0.5;
+			float3 toL = p0.xyz - pos;
+			float dist = length( toL );
+			float rad = max( p0.w, isVmEm ? 36.0 : 64.0 );
+			if ( dist >= rad )
+				continue;
+			float3 lDir = dist > 1e-3 ? ( toL / dist ) : normalWs;
+			float ndotl = saturate( dot( normalWs, lDir ) );
+			if ( ndotl <= 0.005 )
+				continue;
+			float win = saturate( 1.0 - dist / rad );
+			float att = ( 1.0 / ( 1.0 + max( dist * dist, isVmEm ? 100.0 : 160.0 ) / ( rad * rad * 0.065 ) ) ) * win * win;
+			accum += max( r0.rgb, 0.0 ) * ( EmissiveStrength * att * ndotl * ( isVmEm ? 0.50 : 1.1 ) );
+		}
+		int ptCount = clamp( ParticleLightCount, 0, 32 );
+		[loop]
+		for ( int pi = 0; pi < ptCount; pi++ )
+		{
+			float4 p0 = g_ParticleLights[pi * 2 + 0];
+			float4 r0 = g_ParticleLights[pi * 2 + 1];
+			bool isNear = r0.w > 0.5;
+			float3 toL = p0.xyz - pos;
+			float dist = length( toL );
+			float rad = max( p0.w, 32.0 );
+			if ( dist >= rad )
+				continue;
+			float3 lDir = dist > 1e-3 ? ( toL / dist ) : normalWs;
+			float ndotl = saturate( dot( normalWs, lDir ) );
+			if ( ndotl <= 0.005 )
+				continue;
+			float win = saturate( 1.0 - dist / rad );
+			float att = ( 1.0 / ( 1.0 + max( dist * dist, isNear ? 80.0 : 120.0 ) / ( rad * rad * 0.065 ) ) ) * win * win;
+			accum += max( r0.rgb, 0.0 ) * ( EmissiveStrength * att * ndotl * ( isNear ? 0.60 : 0.90 ) );
+		}
+		int bsCount = clamp( BeamSegmentCount, 0, 16 );
+		int curId = -1;
+		float bestDist = 1e20;
+		float3 bestQ = 0.0, bestRgb = 0.0;
+		float bestRad = 0.0;
+		[loop]
+		for ( int bi = 0; bi <= bsCount; bi++ )
+		{
+			int segId = -2;
+			float3 a = 0.0, b = 0.0, rgb = 0.0;
+			float rad = 0.0;
+			if ( bi < bsCount )
+			{
+				float4 s0 = g_BeamSegments[bi * 3 + 0];
+				float4 s1 = g_BeamSegments[bi * 3 + 1];
+				float4 s2 = g_BeamSegments[bi * 3 + 2];
+				a = s0.xyz; b = s1.xyz; rad = max( s0.w, 64.0 );
+				rgb = max( s2.rgb, 0.0 ) * EmissiveStrength;
+				segId = (int)( s2.w + 0.5 );
+			}
+			if ( curId >= 0 && segId != curId )
+			{
+				if ( bestDist < bestRad )
+				{
+					float3 lDir = bestDist > 1e-3 ? ( ( bestQ - pos ) / bestDist ) : normalWs;
+					float ndotl = saturate( dot( normalWs, lDir ) );
+					if ( ndotl > 0.005 )
+					{
+						float win = saturate( 1.0 - bestDist / bestRad );
+						float att = ( 22.0 / ( bestDist + 22.0 ) ) * win * win;
+						accum += bestRgb * ( att * ndotl * 0.70 );
+					}
+				}
+				bestDist = 1e20;
+			}
+			if ( bi < bsCount )
+			{
+				curId = segId;
+				float3 ab = b - a;
+				float bt = saturate( dot( pos - a, ab ) / max( dot( ab, ab ), 1e-4 ) );
+				float3 q = a + ab * bt;
+				float d = length( q - pos );
+				if ( d < bestDist ) { bestDist = d; bestQ = q; bestRgb = rgb; bestRad = rad; }
+			}
+		}
 	}
 	return SoftClampLuma( accum * 0.55, 2.0 );
 }
@@ -185,7 +439,12 @@ float ComputeJacobian( float3 curPos, float3 curN, float3 samplePos, float3 samp
 	if ( id.x >= outW || id.y >= outH )
 		return;
 
-	float4 nData = InNormal.Load( int3( id.xy, 0 ) );
+	// ---- UV-map the half-res trace inputs into this (GI-res) dispatch grid ----
+	uint nW, nH;
+	InNormal.GetDimensions( nW, nH );
+	float2 uv = ( float2( id.xy ) + 0.5 ) / float2( outW, outH );
+	int2 nPx = clamp( int2( uv * float2( nW, nH ) ), int2( 0, 0 ), int2( nW, nH ) - 1 );
+	float4 nData = InNormal.Load( int3( nPx, 0 ) );
 	float linDepth = nData.w;
 	if ( linDepth <= 0.0 )
 	{
@@ -198,7 +457,6 @@ float ComputeJacobian( float3 curPos, float3 curN, float3 samplePos, float3 samp
 
 	uint dW, dH, dLevels;
 	g_tDepthChain.GetDimensions( 0, dW, dH, dLevels );
-	float2 uv = ( float2( id.xy ) + 0.5 ) / float2( outW, outH );
 	int2 px = clamp( int2( uv * float2( dW, dH ) ), int2( 0, 0 ), int2( dW, dH ) - 1 );
 	float3 depthWorldPos = Depth::GetWorldPosition( float2( px ) + 0.5 );
 	float3 viewDir = normalize( g_vCameraPositionWs - depthWorldPos );
@@ -207,8 +465,9 @@ float ComputeJacobian( float3 curPos, float3 curN, float3 samplePos, float3 samp
 	// Convert view-space linDepth back to Euclidean ray distance along viewDir.
 	float camDist = linDepth / max( dot( -viewDir, g_vCameraDirWs.xyz ), 0.05 );
 	float3 worldPos = g_vCameraPositionWs - viewDir * camDist;
-	// Bias gently toward camera as well as normalWs so GI rays never poke through thin ceiling beams into the sky!
-	float3 origin = worldPos + normalWs * 0.35 + viewDir * 0.45;
+	// Clear RGBA16F depth quantization (~0.5u at 800u, ~1u at 1600u) so half-res GI rays don't self-intersect walls.
+	float bias = max( 1.0, min( camDist * 0.0025, 3.5 ) );
+	float3 origin = worldPos + normalWs * bias;
 	float3 sunDir = normalize( SunDirection );
 
 	uint seed = uint( FramePhase * 2048.0 );
@@ -216,7 +475,8 @@ float ComputeJacobian( float3 curPos, float3 curN, float3 samplePos, float3 samp
 	float r2 = Hash01( id.xy, seed + 73u );
 	float r3 = Hash01( id.xy, seed + 199u );
 
-	// 1. Trace 1 cosine-weighted hemisphere candidate ray (half the cost of GiRays = 2!).
+	// 1. Trace 1 cosine-weighted hemisphere candidate ray per GI pixel (ReSTIR temporal +
+	//    spatial reuse reconstructs the rest — the experimental rewrite's 1-spp default).
 	float3 t, b;
 	BuildBasis( normalWs, t, b );
 	float phi = r1 * ( 2.0 * SOFTRT_PI );
@@ -260,30 +520,47 @@ float ComputeJacobian( float3 curPos, float3 curN, float3 samplePos, float3 samp
 				candNorm = hitN;
 			}
 
-			float hitNdotL = saturate( dot( hitN, sunDir ) );
+			// SHARC-style world-space radiance cache on incoming diffuse irradiance (preserves full albedo detail!):
+			// Cache hits skip nested sun + dynamic-light + sky-openness BVH shadow rays on ~87% of GI hits.
 			float3 bounce = 0.0;
 			if ( hitE > 0.01 )
 				bounce += hitAlbedo * ( hitE * 2.2 );
 
-			if ( hitNdotL > 0.01 && !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, sunDir, 10000.0 ) )
-				bounce += hitAlbedo * SunColor * ( hitNdotL * ( bi == 0 ? 0.85 : 0.32 ) );
-
-			if ( DynamicLightCount > 0 && bi < 2 )
-				bounce += hitAlbedo * EvalDynamicBounce( hitPos, hitPos + hitN * 1.5, hitN ) * ( bi == 0 ? 1.0 : 0.45 );
-
-			if ( bi == bounces - 1 )
+			uint shSlot, shKey;
+			float3 cachedIrrad;
+			float hitCamDist = length( hitPos - g_vCameraPositionWs );
+			bool doSharcRefresh = ( ( id.x ^ id.y ^ (uint)( FramePhase * 64.0 ) ) & 7u ) == 0u;
+			if ( !doSharcRefresh && SharcLookup( hitPos, hitN, hitCamDist, cachedIrrad, shSlot, shKey ) )
 			{
-				// Gate the sky-ambient bounce terminator by an actual sky-openness ray (mirrors softrt_bvh_refl_cs)
-				// so fully-enclosed interiors never glow with unconditional horizon-tinted ambient!
-				float3 skyRayDir = normalize( hitN * 0.35 + float3( 0.0, 0.0, 1.0 ) );
-				if ( !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, skyRayDir, 1500.0 ) )
-					bounce += hitAlbedo * lerp( SkyHorizon, SkyZenith, 0.5 ) * ( bi == 0 ? 0.25 : 0.16 );
+				bounce += hitAlbedo * cachedIrrad;
+			}
+			else
+			{
+				float3 irrad = 0.0;
+				// Back-facing hit points never pay for a sun visibility ray (1d early-out).
+				float hitNdotL = saturate( dot( hitN, sunDir ) );
+				if ( hitNdotL > 0.01 && !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, sunDir, 10000.0 ) )
+					irrad += SunColor * ( hitNdotL * 0.85 );
+
+				if ( DynamicLightCount > 0 )
+					irrad += EvalDynamicBounce( hitPos, hitPos + hitN * 1.5, hitN ) * ( bi == 0 ? 1.0 : 0.85 );
+
+				if ( bi == bounces - 1 )
+				{
+					float3 skyRayDir = normalize( hitN * 0.35 + float3( 0.0, 0.0, 1.0 ) );
+					if ( !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, skyRayDir, 1500.0 ) )
+						irrad += lerp( SkyHorizon, SkyZenith, 0.5 ) * 0.20;
+				}
+				SharcAddress( hitPos, hitN, hitCamDist, shSlot, shKey );
+				SharcInsert( shSlot, shKey, irrad, doSharcRefresh );
+				bounce += hitAlbedo * irrad;
 			}
 
-			float bCap = bi == 0 ? MaxBounceLuminance : max( MaxBounceLuminance * 0.65, 0.25 );
-			candRad += throughput * SoftClampLuma( bounce, bCap );
-			throughput *= hitAlbedo * lerp( 0.65, 0.30, hitM );
-			if ( bi == bounces - 1 || max( throughput.r, max( throughput.g, throughput.b ) ) < 0.04 )
+			candRad += throughput * SoftClampLuma( bounce, MaxBounceLuminance );
+			// Preserve physical cosine-weighted Lambertian throughput (capped below 1.0 for stability)
+			// instead of choking by 0.65 per bounce, which killed bounces 2-4 to near zero.
+			throughput *= min( hitAlbedo, 0.90 ) * lerp( 0.96, 0.30, hitM );
+			if ( bi == bounces - 1 || max( throughput.r, max( throughput.g, throughput.b ) ) < 0.012 )
 				break;
 
 			float br1 = Hash01( id.xy, seed + 503u + uint( bi ) * 97u );
@@ -319,18 +596,23 @@ float ComputeJacobian( float3 curPos, float3 curN, float3 samplePos, float3 samp
 	// 2. Temporal reservoir reuse via ReprojectFromLastFrameSs (clamped M prevents ghosting).
 	float2 prevUvOut = 0.0;
 	float validReproj = 0.0;
-	float dynLum = Luma( InDirect.Load( int3( id.xy, 0 ) ).rgb );
+	float4 dirData = InDirect.Load( int3( nPx, 0 ) );
+	float dynLum = Luma( dirData.rgb );
 
 	if ( UseTemporal != 0 )
 	{
 		// ReprojectFromLastFrameSs returns screen-pixel coords [0..ViewportSize] (RenderView.cs:FillViewportConstants), NOT NDC!
+		// Remove the integer-pixel floor bias (px+0.5 vs uv*dSize) so stationary frames hit exact GI-res texel centers.
+		float2 pxBias = ( float2( px ) + 0.5 ) - uv * float2( dW, dH );
 		float3 prevSs = ReprojectFromLastFrameSs( worldPos );
-		float2 prevUv = prevSs.xy * g_vInvViewportSize;
+		float2 prevUv = ( prevSs.xy - pxBias ) * g_vInvViewportSize;
 		if ( all( isfinite( prevUv ) ) && all( prevUv >= 0.0 ) && all( prevUv <= 1.0 ) && prevSs.z >= 0.0 && prevSs.z <= 1.0 )
 		{
+			// Reservoir history lives at GI-res; the normal history stays half-res.
 			int2 pCoord = clamp( int2( prevUv * float2( outW, outH ) ), int2( 0, 0 ), int2( outW, outH ) - 1 );
-			float4 pNorm = PrevNormal.Load( int3( pCoord, 0 ) );
-			if ( pNorm.w > 0.0 && dot( pNorm.xyz, normalWs ) > 0.85 && abs( pNorm.w - linDepth ) <= max( 8.0, linDepth * 0.12 ) )
+			int2 pNormCoord = clamp( int2( prevUv * float2( nW, nH ) ), int2( 0, 0 ), int2( nW, nH ) - 1 );
+			float4 pNorm = PrevNormal.Load( int3( pNormCoord, 0 ) );
+			if ( pNorm.w > 0.0 && dot( normalize( pNorm.xyz ), normalWs ) > 0.90 && abs( pNorm.w - linDepth ) <= max( 4.0, linDepth * 0.06 ) )
 			{
 				prevUvOut = prevUv;
 				validReproj = 1.0;

@@ -1,6 +1,14 @@
 // SoftRT BVH compute tracer (half-res): compact L1-cached PBR materials, BVH sun shadows,
 // exact Source 2 dynamic lights (flashlight/weapons/lamps), 2-bounce colored GI, GGX specular,
 // and SVGF neighborhood-clamped temporal accumulation with luminance moments.
+//
+// EXPERIMENTAL REWRITE:
+// - Back-facing pixels already skip sun shadow rays (ndotl gate); lights outside the
+//   attenuation radius or facing away already skip the BVH — documented + kept.
+// - Dynamic-light shadow rays are now bounded: at most 4 visibility rays per pixel for the
+//   dominant contributors; weaker lights contribute unshadowed (they did before too when
+//   under the 1.5% threshold — dense lamp clusters no longer trace N shadow rays).
+// - GiRays default dropped to 1 (ReSTIR handles the on path; 1 spp + denoise covers the off path).
 // HEADER: DevShader = true;
 // HEADER: Description = "SoftRT BVH PBR trace & SVGF temporal";
 
@@ -12,13 +20,20 @@ Mode( Default );
 #include "sbox/view.slangh"
 #include "sbox/math.slangh"
 #include "sbox/classes/depth.slangh"
+DynamicCombo( D_MSAA_NORMALS, 0..1, Sys( PC ) );
 #include "sbox/classes/normals.slangh"
+int HasNormalsGBuffer < Attribute( "HasNormalsGBuffer" ); Default( 0 ); >;
 #include "sbox/classes/bvh.slangh"
 #include "softrt_bvh_common.slangh"
 #include "softrt_dyn_common.slangh"
 #include "softrt_sky_common.slangh"
 
 StructuredBuffer<float4> g_DynamicLights < Attribute( "DynamicLights" ); >;
+StructuredBuffer<uint> g_TileLights < Attribute( "TileLights" ); >;
+StructuredBuffer<float4> g_EmissiveLights < Attribute( "EmissiveLights" ); >;
+StructuredBuffer<float4> g_ParticleLights < Attribute( "ParticleLights" ); >;
+StructuredBuffer<float4> g_BeamSegments < Attribute( "BeamSegments" ); >;
+Texture2D<float4> g_LightCookie < Attribute( "LightCookie" ); >;
 StructuredBuffer<float4> g_WaterPlanes < Attribute( "WaterPlanes" ); >;
 StructuredBuffer<float4> g_PlayerCapsules < Attribute( "PlayerCapsules" ); >; // 2 float4s/capsule: (a.xyz, r), (b.xyz, active)
 
@@ -28,7 +43,9 @@ RWTexture2D<float4> OutDirect < Attribute( "OutDirect" ); >; // rgb=dynamic diff
 RWTexture2D<float4> OutNormal < Attribute( "OutNormal" ); >; // xyz=normalWs, w=linDepth
 RWTexture2D<float4> OutMat < Attribute( "OutMat" ); >;       // x=roughness, y=metallic, z=emissive, w=matched
 RWTexture2D<float4> OutAlbedo < Attribute( "OutAlbedo" ); >; // rgb=linear BVH base color, a=1 when matched
-RWTexture2D<float4> OutShadowPenumbra < Attribute( "OutShadowPenumbra" ); >; // r=contact-hardening penumbra [0=sharp..1=soft], g=blockerDistNorm
+RWTexture2D<float4> OutShadowPenumbra < Attribute( "OutShadowPenumbra" ); >; // r=contact-hardening penumbra [0=sharp..1=soft], g=slot, b=triHi, a=triLo
+RWTexture2D<float4> OutDomLight < Attribute( "OutDomLight" ); >; // rgb=weighted shadowed dynamic light dir (len=directivity), a=weight
+RWTexture2D<float4> OutSpec < Attribute( "OutSpec" ); >;         // rgb=colored dynamic-light GGX specular, a=1
 RWTexture2D<float4> OutVmLight < Attribute( "OutVmLight" ); >; // 4x1 probe at camera for first-person hands & weapons
 RWTexture2D<float4> OutVmTrace < Attribute( "OutVmTrace" ); >; // half-res per-pixel viewmodel direct light + soft sunVis (-1 when non-VM)
 RWTexture2D<float4> OutMoments < Attribute( "OutMoments" ); >; // x=m1(luma), y=m2(luma^2), z=histLen, w=dynLuma
@@ -48,13 +65,22 @@ float SkyCloudiness < Attribute( "SkyCloudiness" ); Default( 0.35 ); >;
 float SkyStars < Attribute( "SkyStars" ); Default( 0.0 ); >;
 float SkyTime < Attribute( "SkyTime" ); Default( 0.0 ); >;
 float SunRadius < Attribute( "SunRadius" ); Default( 0.02 ); >;
-int GiRays < Attribute( "GiRays" ); Default( 2 ); >;
+int GiRays < Attribute( "GiRays" ); Default( 1 ); >;
 int GiBounces < Attribute( "GiBounces" ); Default( 1 ); >;
 float GiMaxDist < Attribute( "GiMaxDist" ); Default( 2560.0 ); >;
 float MaxBounceLuminance < Attribute( "MaxBounceLuminance" ); Default( 3.5 ); >;
 float FramePhase < Attribute( "FramePhase" ); Default( 0.0 ); >;
 int DynamicLightCount < Attribute( "DynamicLightCount" ); Default( 0 ); >;
+int HasTileLights < Attribute( "HasTileLights" ); Default( 0 ); >;
+float4 TileParams < Attribute( "TileParams" ); Default4( 1, 1, 1, 1 ); >; // halfW, halfH, tilesX, tilesY
 float DynamicLightScale < Attribute( "DynamicLightScale" ); Default( 1.0 ); >;
+int EnableEmissiveLights < Attribute( "EnableEmissiveLights" ); Default( 0 ); >;
+float EmissiveStrength < Attribute( "EmissiveStrength" ); Default( 1.0 ); >;
+int ParticleLightCount < Attribute( "ParticleLightCount" ); Default( 0 ); >;
+int BeamSegmentCount < Attribute( "BeamSegmentCount" ); Default( 0 ); >;
+int HasLightCookie < Attribute( "HasLightCookie" ); Default( 0 ); >;
+float3 LightCookieLeft < Attribute( "LightCookieLeft" ); Default3( 0.0, 1.0, 0.0 ); >;
+float3 LightCookieUp < Attribute( "LightCookieUp" ); Default3( 0.0, 0.0, 1.0 ); >;
 int WaterPlaneCount < Attribute( "WaterPlaneCount" ); Default( 0 ); >;
 float WaterTime < Attribute( "WaterTime" ); Default( 0.0 ); >;
 float4 PlayerCapsuleBase < Attribute( "PlayerCapsuleBase" ); Default4( 0.0, 0.0, 0.0, 0.0 ); >; // feet.xyz, enabled (>0)
@@ -133,8 +159,9 @@ float3 SoftClampLuma( float3 c, float maxLum )
 	return l > 1e-4 ? c * ( rolled / l ) : c;
 }
 
-// Compact isotropic GGX specular BRDF (returns scalar highlight intensity before F0 tinting).
-float EvalGgxSpec( float3 n, float3 v, float3 l, float roughness )
+// Physically-based isotropic Cook-Torrance GGX specular BRDF with Schlick Fresnel.
+// Matches SoftRT's un-divided diffuse irradiance (albedo * E) via the PI factor (PI * D * V * F * NdotL).
+float3 EvalGgxFresnelRgb( float3 n, float3 v, float3 l, float roughness, float3 f0 )
 {
 	float ndotl = saturate( dot( n, l ) );
 	float ndotv = max( saturate( dot( n, v ) ), 1e-4 );
@@ -143,6 +170,7 @@ float EvalGgxSpec( float3 n, float3 v, float3 l, float roughness )
 
 	float3 h = normalize( l + v );
 	float ndoth = saturate( dot( n, h ) );
+	float vdoth = saturate( dot( v, h ) );
 	float a = max( roughness * roughness, 0.004 );
 	float a2 = a * a;
 	float denom = ndoth * ndoth * ( a2 - 1.0 ) + 1.0;
@@ -150,10 +178,16 @@ float EvalGgxSpec( float3 n, float3 v, float3 l, float roughness )
 
 	float k = ( roughness + 1.0 );
 	k = ( k * k ) * 0.125;
-	float Gv = ndotv / ( ndotv * ( 1.0 - k ) + k );
-	float Gl = ndotl / ( ndotl * ( 1.0 - k ) + k );
+	float vis = 0.25 / max( ( ndotv * ( 1.0 - k ) + k ) * ( ndotl * ( 1.0 - k ) + k ), 1e-4 );
+	float fres = pow( 1.0 - vdoth, 5.0 );
+	float3 fTint = f0 + ( 1.0 - f0 ) * fres;
+	return fTint * min( D * vis * ndotl * SOFTRT_PI, 12.0 );
+}
 
-	return min( D * Gv * Gl * ndotl * 0.35, 6.0 );
+// Compact isotropic GGX specular BRDF (returns scalar highlight intensity for sun fallback).
+float EvalGgxSpec( float3 n, float3 v, float3 l, float roughness )
+{
+	return Luma( EvalGgxFresnelRgb( n, v, l, roughness, float3( 0.04, 0.04, 0.04 ) ) );
 }
 
 float3 DecodeOctahedral( float2 enc )
@@ -167,7 +201,7 @@ float3 DecodeOctahedral( float2 enc )
 
 float3 SafeNormal( int2 px, int2 maxPx, float3 viewDir )
 {
-	if ( NormalsTextureIndex != -1 )
+	if ( HasNormalsGBuffer != 0 )
 	{
 		float4 gn = Normals::Load( px );
 		if ( gn.a >= 0.5 && all( isfinite( gn.xy ) ) )
@@ -228,10 +262,11 @@ float3 SafeNormal( int2 px, int2 maxPx, float3 viewDir )
 
 // Intersect camera ray directly with detected horizontal water slabs!
 // Crucial because water is translucent, so DepthChain stores the submerged pool floor, NOT the water surface.
-bool IntersectWaterPlane( float3 ro, float3 rd, float maxDist, out float outT, out float3 outPos )
+bool IntersectWaterPlane( float3 ro, float3 rd, float maxDist, out float outT, out float3 outPos, out bool outPreserveShader )
 {
 	outT = maxDist;
 	outPos = 0.0;
+	outPreserveShader = false;
 	if ( abs( rd.z ) < 1e-4 )
 		return false;
 
@@ -240,37 +275,43 @@ bool IntersectWaterPlane( float3 ro, float3 rd, float maxDist, out float outT, o
 	for ( int i = 0; i < count; i++ )
 	{
 		float4 bounds = g_WaterPlanes[i * 2];
-		float wz = g_WaterPlanes[i * 2 + 1].x;
+		float4 meta = g_WaterPlanes[i * 2 + 1];
+		float wz = meta.x;
 		float t = ( wz - ro.z ) / rd.z;
 		if ( t <= 1.0 || t >= outT )
 			continue;
 		float3 hit = ro + rd * t;
-		if ( hit.x >= bounds.x - 16.0 && hit.x <= bounds.z + 16.0 && hit.y >= bounds.y - 16.0 && hit.y <= bounds.w + 16.0 )
+		if ( hit.x >= bounds.x - 2.0 && hit.x <= bounds.z + 2.0 && hit.y >= bounds.y - 2.0 && hit.y <= bounds.w + 2.0 )
 		{
 			outT = t;
 			outPos = hit;
+			outPreserveShader = meta.w > 0.5;
 			found = true;
 		}
 	}
 	return found;
 }
 
-// Check whether a rasterized 3D WaterBody wave surface point lies inside a detected water slab's XY & wave-height envelope.
-bool PointInWaterWaveBand( float3 worldPos, out float outWaterZ )
+// Check whether a rasterized 3D WaterBody / custom ocean wave surface point lies inside a detected water slab's XY & wave-height envelope.
+bool PointInWaterWaveBand( float3 worldPos, out float outWaterZ, out bool outPreserveShader )
 {
 	outWaterZ = 0.0;
+	outPreserveShader = false;
 	int count = clamp( WaterPlaneCount, 0, 16 );
 	for ( int i = 0; i < count; i++ )
 	{
 		float4 bounds = g_WaterPlanes[i * 2];
 		float4 meta = g_WaterPlanes[i * 2 + 1];
 		float wz = meta.x;
-		float pad = max( meta.z, 8.0 );
-		if ( worldPos.x >= bounds.x - 16.0 && worldPos.x <= bounds.z + 16.0
-			&& worldPos.y >= bounds.y - 16.0 && worldPos.y <= bounds.w + 16.0
+		float pad = meta.z;
+		if ( pad <= 0.01 )
+			continue;
+		if ( worldPos.x >= bounds.x - 2.0 && worldPos.x <= bounds.z + 2.0
+			&& worldPos.y >= bounds.y - 2.0 && worldPos.y <= bounds.w + 2.0
 			&& abs( worldPos.z - wz ) <= pad )
 		{
 			outWaterZ = wz;
+			outPreserveShader = meta.w > 0.5;
 			return true;
 		}
 	}
@@ -388,75 +429,541 @@ bool IsDynamicShadowBlocked( float3 ro, float3 rd, float maxT, bool isDynamicSur
 	return RayHitsPlayerCapsule( ro, rd, maxT, isDynamicSurface );
 }
 
-float3 EvalDynamicLights( float3 pos, float3 origin, float3 normalWs, float3 viewDir, float roughness, bool traceShadows, bool checkDynShadows, bool isDynamicSurface, inout float outSpec )
+bool EvalSingleLightNoShadow( int i, float3 pos, float3 normalWs, out float4 outV0, out float4 outV1, out float3 outLDir, out float outDist, out float outAtten, out float outNdotL, out float3 outLightRgb, out bool outCastsShadows, out float outScore )
 {
-	int count = clamp( DynamicLightCount, 0, 128 );
+	outV0 = 0.0;
+	outV1 = 0.0;
+	outLDir = 0.0;
+	outDist = 0.0;
+	outAtten = 0.0;
+	outNdotL = 0.0;
+	outLightRgb = 0.0;
+	outCastsShadows = false;
+	outScore = 0.0;
+
+	int baseIdx = i * 4;
+	float4 v0 = g_DynamicLights[baseIdx + 0]; // pos.xyz, radius
+	float4 v1 = g_DynamicLights[baseIdx + 1]; // linearRgb, flags (bit0=isSpot, bit1=castShadows, bit2=hasCookie)
+	float4 v2 = g_DynamicLights[baseIdx + 2]; // spotDir.xyz (or atten0 in x for point), truncation
+	float4 v3 = g_DynamicLights[baseIdx + 3]; // cosInner, cosOuter, atten1, atten2
+
+	int flags = (int)( v1.w + 0.5 );
+	bool isSpot = ( flags & 1 ) != 0;
+	bool lightCastsShadows = ( flags & 2 ) != 0;
+
+	float3 toLight = v0.xyz - pos;
+	float dist = length( toLight );
+	float radius = max( v0.w, 1.0 );
+	if ( dist <= 0.001 || dist >= radius )
+		return false;
+
+	float3 lDir = toLight / dist;
+	float ndotl = saturate( dot( normalWs, lDir ) );
+	if ( ndotl <= 0.001 )
+		return false;
+
+	// Exact Borealis/Source 2 distance falloff (obsolete.slangh:CalculateDistanceFalloff) + smooth outer-radius fade
+	// so lights never pop abruptly at dist == radius.
+	float distSq = max( dist * dist, 1.0 );
+	float atten0 = isSpot ? 0.0 : max( v2.x, 0.0 );
+	float denom = max( atten0 + dist * v3.z + distSq * v3.w, 1e-4 );
+	float atten = saturate( 1.0 / denom - v2.w ) * smoothstep( radius, radius * 0.88, dist );
+
+	float3 cookieTint = float3( 1.0, 1.0, 1.0 );
+	if ( isSpot )
+	{
+		float3 spotDir = normalize( v2.xyz );
+		float cosAng = dot( -lDir, spotDir );
+		bool hasCookie = ( flags & 4 ) != 0 && HasLightCookie != 0;
+		if ( hasCookie )
+		{
+			// Exact Borealis cookie projection (binned_light.slangh:GetCookieUV + lighting.slangh:394).
+			float3 rel = pos - v0.xyz;
+			float xLS = dot( rel, spotDir );
+			if ( xLS <= 0.001 )
+				return false;
+			float tanHalf = sqrt( max( 1.0 - v3.y * v3.y, 0.0 ) ) / max( v3.y, 0.001 );
+			float2 ndc = float2( dot( rel, LightCookieLeft ), dot( rel, LightCookieUp ) ) / ( xLS * max( tanHalf, 0.001 ) );
+			float2 cUv = ndc * float2( 0.5, -0.5 ) + 0.5;
+			if ( any( cUv < 0.0 ) || any( cUv > 1.0 ) )
+				return false;
+			float4 ck = g_LightCookie.SampleLevel( g_sBilinearClamp, cUv, 0 );
+			cookieTint = max( ck.rgb * ck.a, 0.0 );
+			if ( max( cookieTint.r, max( cookieTint.g, cookieTint.b ) ) <= 0.001 )
+				return false;
+		}
+		else
+		{
+			// Linear Borealis spotlight cone (matches light.slangh:312 instead of darkening the outer penumbra).
+			float cone = saturate( ( cosAng - v3.y ) / max( v3.x - v3.y, 0.005 ) );
+			if ( cone <= 0.001 )
+				return false;
+			atten *= cone;
+		}
+	}
+
+	float3 lightRgb = v1.rgb * cookieTint;
+	float lightPower = max( lightRgb.r, max( lightRgb.g, lightRgb.b ) ) * atten;
+	if ( lightPower <= 0.0005 )
+		return false;
+
+	outV0 = v0;
+	outV1 = v1;
+	outLDir = lDir;
+	outDist = dist;
+	outAtten = atten;
+	outNdotL = ndotl;
+	outLightRgb = lightRgb;
+	outCastsShadows = lightCastsShadows;
+	outScore = lightPower * ndotl;
+	return true;
+}
+
+float3 EvalDynamicLightsEx( float3 pos, float3 origin, float3 normalWs, float3 viewDir, float roughness, float3 specF0, bool traceShadows, bool checkDynShadows, bool isDynamicSurface, out float3 outSpecRgb, out float3 outDomDir, out float outDomWeight, bool useTile = false, uint tileBase = 0u )
+{
+	outSpecRgb = 0.0;
+	outDomDir = 0.0;
+	outDomWeight = 0.0;
+	int count = clamp( DynamicLightCount, 0, 256 );
 	if ( count <= 0 )
 		return 0.0;
 
+	uint iterCount = (uint)count;
+	bool tiled = false;
+	if ( useTile && HasTileLights != 0 )
+	{
+		uint tc = g_TileLights[tileBase];
+		if ( tc == 0u )
+			return 0.0;
+		if ( tc <= 31u )
+		{
+			iterCount = tc;
+			tiled = true;
+		}
+	}
+
+	// Pixel-local top-8 selection ranked by actual received irradiance (lightPower * ndotl) at this surface point.
+	// Eliminates camera-sort order thrashing AND never adds unshadowed tail lights that leak through solid walls!
+	static const int MAX_SEL_LIGHTS = 8;
+	int topIdx[MAX_SEL_LIGHTS];
+	float topScore[MAX_SEL_LIGHTS];
+	[unroll]
+	for ( int k = 0; k < MAX_SEL_LIGHTS; k++ )
+	{
+		topIdx[k] = -1;
+		topScore[k] = 0.0;
+	}
+	int minSlot = 0;
+	float minScore = 0.0;
+	float maxScore = 0.0;
+
+	[loop]
+	for ( uint iter = 0u; iter < iterCount; iter++ )
+	{
+		int i = tiled ? (int)g_TileLights[tileBase + 1u + iter] : (int)iter;
+		float4 v0, v1;
+		float3 lDir, lightRgb;
+		float dist, atten, ndotl, score;
+		bool lightCastsShadows;
+		if ( !EvalSingleLightNoShadow( i, pos, normalWs, v0, v1, lDir, dist, atten, ndotl, lightRgb, lightCastsShadows, score ) )
+			continue;
+
+		maxScore = max( maxScore, score );
+		if ( score > minScore )
+		{
+			topIdx[minSlot] = i;
+			topScore[minSlot] = score;
+			minSlot = 0;
+			minScore = topScore[0];
+			[unroll]
+			for ( int k = 1; k < MAX_SEL_LIGHTS; k++ )
+			{
+				if ( topScore[k] < minScore )
+				{
+					minScore = topScore[k];
+					minSlot = k;
+				}
+			}
+		}
+	}
+
+	if ( maxScore <= 0.0 )
+		return 0.0;
+
+	float minKeepScore = max( 0.0015, maxScore * 0.025 );
 	float3 accum = 0.0;
+	[loop]
+	for ( int s = 0; s < MAX_SEL_LIGHTS; s++ )
+	{
+		int li = topIdx[s];
+		if ( li < 0 || topScore[s] < minKeepScore )
+			continue;
+
+		float4 v0, v1;
+		float3 lDir, lightRgb;
+		float dist, atten, ndotl, score;
+		bool lightCastsShadows;
+		if ( !EvalSingleLightNoShadow( li, pos, normalWs, v0, v1, lDir, dist, atten, ndotl, lightRgb, lightCastsShadows, score ) )
+			continue;
+
+		// Trace visibility for EVERY selected light (up to 12) so blocked lamps never leak through walls/floors.
+		// Exclude any small dynamic prop enclosing the light center so lamp bulbs/cages/housings never block their own light!
+		if ( traceShadows )
+		{
+			float pull = lightCastsShadows ? min( 6.0, dist * 0.2 ) : min( 18.0, dist * 0.35 );
+			float rayMax = max( dist - pull, 0.5 );
+			if ( TraceBvhAnyHitAlpha( origin, lDir, rayMax ) || ( checkDynShadows && lightCastsShadows && IsDynamicShadowBlocked( origin, lDir, rayMax, isDynamicSurface, true, v0.xyz ) ) )
+				continue;
+		}
+
+		float fadeW = smoothstep( minKeepScore, minKeepScore * 2.5, topScore[s] );
+		float3 energy = lightRgb * ( atten * DynamicLightScale * fadeW );
+		float3 contrib = energy * ndotl;
+		accum += contrib;
+		float cw = Luma( contrib );
+		outDomDir += lDir * cw;
+		outDomWeight += cw;
+		if ( EnablePbrMaterials != 0 && SpecularStrength > 0.001 )
+			outSpecRgb += energy * EvalGgxFresnelRgb( normalWs, viewDir, lDir, roughness, specF0 );
+	}
+
+	outSpecRgb = SoftClampLuma( outSpecRgb, 6.0 );
+	return SoftClampLuma( accum, 12.0 );
+}
+
+// Evaluates real scene-derived HDR emissive clusters extracted from ColorBuffer (physgun barrel/beam/grab ball,
+// workshop glowing props, neon signs, screens, fire) with pixel-local top-8 selection and full BVH shadowing.
+float3 EvalEmissiveLights( float3 pos, float3 origin, float3 normalWs, float3 viewDir, float roughness, float3 specF0, bool traceShadows, bool isViewmodelReceiver, inout float3 outSpecRgb, inout float3 outDomDir, inout float outDomWeight )
+{
+	if ( EnableEmissiveLights == 0 || EmissiveStrength <= 0.001 )
+		return 0.0;
+	uint count = min( (uint)max( g_EmissiveLights[32].x, 0.0 ), 16u );
+	if ( count == 0u )
+		return 0.0;
+
+	static const int MAX_SEL_EM = 8;
+	int topIdx[MAX_SEL_EM];
+	float topScore[MAX_SEL_EM];
+	[unroll]
+	for ( int k = 0; k < MAX_SEL_EM; k++ )
+	{
+		topIdx[k] = -1;
+		topScore[k] = 0.0;
+	}
+	int minSlot = 0;
+	float minScore = 0.0;
+	float maxScore = 0.0;
+
+	[loop]
+	for ( uint i = 0u; i < count; i++ )
+	{
+		float4 p0 = g_EmissiveLights[i * 2u + 0u];
+		float4 r0 = g_EmissiveLights[i * 2u + 1u];
+		float3 emRgb = max( r0.rgb, 0.0 ) * EmissiveStrength;
+		if ( max( emRgb.r, max( emRgb.g, emRgb.b ) ) <= 0.001 )
+			continue;
+
+		bool isVmEmitter = r0.w > 0.5;
+		float3 toLight = p0.xyz - pos;
+		float dist = length( toLight );
+		float radius = max( p0.w, isVmEmitter ? 24.0 : 64.0 );
+		if ( dist >= radius )
+			continue;
+
+		float3 lDir = dist > 1e-3 ? ( toLight / dist ) : normalWs;
+		float ndotl = isVmEmitter ? lerp( saturate( dot( normalWs, lDir ) ), saturate( dot( normalWs, lDir ) * 0.65 + 0.35 ), isViewmodelReceiver ? 0.85 : 0.0 ) : saturate( dot( normalWs, lDir ) );
+		if ( ndotl <= 0.005 )
+			continue;
+
+		float fallDistSq = isVmEmitter ? max( dist * dist, isViewmodelReceiver ? 4.0 : 36.0 ) : max( dist * dist, 144.0 );
+		float win = saturate( 1.0 - dist / radius );
+		float atten = ( 1.0 / ( 1.0 + fallDistSq / ( radius * radius * 0.065 ) ) ) * win * win;
+		float3 energy = emRgb * ( atten * ( isVmEmitter ? 0.85 : 1.45 ) );
+		float score = max( energy.r, max( energy.g, energy.b ) ) * ndotl;
+		if ( score <= 0.001 )
+			continue;
+
+		maxScore = max( maxScore, score );
+		if ( score > minScore )
+		{
+			topIdx[minSlot] = (int)i;
+			topScore[minSlot] = score;
+			minSlot = 0;
+			minScore = topScore[0];
+			[unroll]
+			for ( int k = 1; k < MAX_SEL_EM; k++ )
+			{
+				if ( topScore[k] < minScore )
+				{
+					minScore = topScore[k];
+					minSlot = k;
+				}
+			}
+		}
+	}
+
+	if ( maxScore <= 0.0 )
+		return 0.0;
+
+	float minKeepScore = max( 0.001, maxScore * 0.01 );
+	float3 accum = 0.0;
+	[loop]
+	for ( int s = 0; s < MAX_SEL_EM; s++ )
+	{
+		int ei = topIdx[s];
+		if ( ei < 0 || topScore[s] < minKeepScore )
+			continue;
+
+		float4 p0 = g_EmissiveLights[(uint)ei * 2u + 0u];
+		float4 r0 = g_EmissiveLights[(uint)ei * 2u + 1u];
+		float3 emRgb = max( r0.rgb, 0.0 ) * EmissiveStrength;
+		bool isVmEmitter = r0.w > 0.5;
+		float3 toLight = p0.xyz - pos;
+		float dist = length( toLight );
+		float radius = max( p0.w, isVmEmitter ? 24.0 : 64.0 );
+		float3 lDir = dist > 1e-3 ? ( toLight / dist ) : normalWs;
+		float ndotl = isVmEmitter ? lerp( saturate( dot( normalWs, lDir ) ), saturate( dot( normalWs, lDir ) * 0.65 + 0.35 ), isViewmodelReceiver ? 0.85 : 0.0 ) : saturate( dot( normalWs, lDir ) );
+		float fallDistSq = isVmEmitter ? max( dist * dist, isViewmodelReceiver ? 4.0 : 36.0 ) : max( dist * dist, 144.0 );
+		float win = saturate( 1.0 - dist / radius );
+		float atten = ( 1.0 / ( 1.0 + fallDistSq / ( radius * radius * 0.065 ) ) ) * win * win;
+		float3 energy = emRgb * ( atten * ( isVmEmitter ? 0.85 : 1.45 ) );
+
+		float minShadowDist = isVmEmitter ? 8.0 : 16.0;
+		if ( traceShadows && !isViewmodelReceiver && dist > minShadowDist )
+		{
+			float pull = isVmEmitter ? min( 6.0, dist * 0.25 ) : min( 12.0, dist * 0.25 );
+			if ( TraceBvhAnyHitAlpha( origin, lDir, max( dist - pull, 1.0 ) ) )
+				continue;
+		}
+
+		float3 contrib = energy * ndotl;
+		accum += contrib;
+		float cw = Luma( contrib );
+		outDomDir += lDir * cw;
+		outDomWeight += cw;
+		if ( EnablePbrMaterials != 0 && SpecularStrength > 0.001 )
+			outSpecRgb += energy * EvalGgxFresnelRgb( normalWs, viewDir, lDir, roughness, specF0 );
+	}
+
+	return SoftClampLuma( accum, 6.0 );
+}
+
+// Evaluates exact 3D world-space live particle lights (orbiting weapon particles, sparks, fire, plasma orbs)
+// with pixel-local top-8 selection and full BVH shadowing on world receivers.
+float3 EvalParticleLights( float3 pos, float3 origin, float3 normalWs, float3 viewDir, float roughness, float3 specF0, bool traceShadows, bool isViewmodelReceiver, inout float3 outSpecRgb, inout float3 outDomDir, inout float outDomWeight )
+{
+	if ( EnableEmissiveLights == 0 || EmissiveStrength <= 0.001 )
+		return 0.0;
+	int count = clamp( ParticleLightCount, 0, 32 );
+	if ( count <= 0 )
+		return 0.0;
+
+	static const int MAX_SEL_PT = 8;
+	int topIdx[MAX_SEL_PT];
+	float topScore[MAX_SEL_PT];
+	[unroll]
+	for ( int k = 0; k < MAX_SEL_PT; k++ )
+	{
+		topIdx[k] = -1;
+		topScore[k] = 0.0;
+	}
+	int minSlot = 0;
+	float minScore = 0.0;
+	float maxScore = 0.0;
+
 	[loop]
 	for ( int i = 0; i < count; i++ )
 	{
-		int baseIdx = i * 4;
-		float4 v0 = g_DynamicLights[baseIdx + 0]; // pos.xyz, radius
-		float4 v1 = g_DynamicLights[baseIdx + 1]; // linearRgb, flags (bit0=isSpot, bit1=castShadows)
-		float4 v2 = g_DynamicLights[baseIdx + 2]; // spotDir.xyz (or atten0 in x for point), truncation
-		float4 v3 = g_DynamicLights[baseIdx + 3]; // cosInner, cosOuter, atten1, atten2
+		float4 p0 = g_ParticleLights[i * 2 + 0];
+		float4 r0 = g_ParticleLights[i * 2 + 1];
+		float3 ptRgb = max( r0.rgb, 0.0 ) * EmissiveStrength;
+		if ( max( ptRgb.r, max( ptRgb.g, ptRgb.b ) ) <= 0.001 )
+			continue;
 
-		int flags = (int)( v1.w + 0.5 );
-		bool isSpot = ( flags & 1 ) != 0;
-		bool lightCastsShadows = ( flags & 2 ) != 0;
-
-		float3 toLight = v0.xyz - pos;
+		bool isNear = r0.w > 0.5;
+		float3 toLight = p0.xyz - pos;
 		float dist = length( toLight );
-		float radius = max( v0.w, 1.0 );
-		if ( dist <= 0.001 || dist >= radius )
+		float radius = max( p0.w, 32.0 );
+		if ( dist >= radius )
 			continue;
 
-		float3 lDir = toLight / dist;
-		float ndotl = saturate( dot( normalWs, lDir ) );
-		if ( ndotl <= 0.001 )
+		float3 lDir = dist > 1e-3 ? ( toLight / dist ) : normalWs;
+		float ndotl = isNear ? lerp( saturate( dot( normalWs, lDir ) ), saturate( dot( normalWs, lDir ) * 0.65 + 0.35 ), isViewmodelReceiver ? 0.75 : 0.0 ) : saturate( dot( normalWs, lDir ) );
+		if ( ndotl <= 0.005 )
 			continue;
 
-		// Exact Borealis/Source 2 distance falloff (obsolete.slangh:CalculateDistanceFalloff) + constant attenuation.
-		float distSq = max( dist * dist, 1.0 );
-		float atten0 = isSpot ? 0.0 : max( v2.x, 0.0 );
-		float denom = max( atten0 + dist * v3.z + distSq * v3.w, 1e-4 );
-		float atten = saturate( 1.0 / denom - v2.w );
+		float fallDistSq = isNear ? max( dist * dist, isViewmodelReceiver ? 24.0 : 80.0 ) : max( dist * dist, 120.0 );
+		float win = saturate( 1.0 - dist / radius );
+		float atten = ( 1.0 / ( 1.0 + fallDistSq / ( radius * radius * 0.065 ) ) ) * win * win;
+		float3 energy = ptRgb * ( atten * ( isNear ? 0.75 : 1.45 ) );
+		float score = max( energy.r, max( energy.g, energy.b ) ) * ndotl;
+		if ( score <= 0.001 )
+			continue;
 
-		if ( isSpot )
+		maxScore = max( maxScore, score );
+		if ( score > minScore )
 		{
-			// Linear Borealis spotlight cone (matches light.slangh:312 instead of darkening the outer penumbra).
-			float cosAng = dot( -lDir, normalize( v2.xyz ) );
-			float cone = saturate( ( cosAng - v3.y ) / max( v3.x - v3.y, 0.005 ) );
-			if ( cone <= 0.001 )
-				continue;
-			atten *= cone;
+			topIdx[minSlot] = i;
+			topScore[minSlot] = score;
+			minSlot = 0;
+			minScore = topScore[0];
+			[unroll]
+			for ( int k = 1; k < MAX_SEL_PT; k++ )
+			{
+				if ( topScore[k] < minScore )
+				{
+					minScore = topScore[k];
+					minSlot = k;
+				}
+			}
 		}
-
-		float lightPower = max( v1.r, max( v1.g, v1.b ) ) * atten;
-		if ( lightPower <= 0.0005 )
-			continue;
-
-		// Skip shadow rays for lights contributing < 1.5% of already-accumulated direct lighting.
-		// Exclude any small dynamic prop enclosing the light center so lamp bulbs/cages/housings never block their own light!
-		bool worthShadow = traceShadows && lightCastsShadows && ( lightPower >= max( 0.002, Luma( accum ) * 0.015 ) );
-		if ( worthShadow )
-		{
-			float pull = min( 6.0, dist * 0.2 );
-			float rayMax = max( dist - pull, 0.5 );
-			if ( TraceBvhAnyHitAlpha( origin, lDir, rayMax ) || ( checkDynShadows && IsDynamicShadowBlocked( origin, lDir, rayMax, isDynamicSurface, true, v0.xyz ) ) )
-				continue;
-		}
-
-		float3 energy = v1.rgb * ( atten * DynamicLightScale );
-		accum += energy * ndotl;
-		if ( EnablePbrMaterials != 0 && SpecularStrength > 0.001 )
-			outSpec += Luma( energy ) * EvalGgxSpec( normalWs, viewDir, lDir, roughness );
 	}
 
-	return SoftClampLuma( accum, 12.0 );
+	if ( maxScore <= 0.0 )
+		return 0.0;
+
+	float minKeepScore = max( 0.001, maxScore * 0.01 );
+	float3 accum = 0.0;
+	[loop]
+	for ( int s = 0; s < MAX_SEL_PT; s++ )
+	{
+		int pi = topIdx[s];
+		if ( pi < 0 || topScore[s] < minKeepScore )
+			continue;
+
+		float4 p0 = g_ParticleLights[pi * 2 + 0];
+		float4 r0 = g_ParticleLights[pi * 2 + 1];
+		float3 ptRgb = max( r0.rgb, 0.0 ) * EmissiveStrength;
+		bool isNear = r0.w > 0.5;
+		float3 toLight = p0.xyz - pos;
+		float dist = length( toLight );
+		float radius = max( p0.w, 32.0 );
+		float3 lDir = dist > 1e-3 ? ( toLight / dist ) : normalWs;
+		float ndotl = isNear ? lerp( saturate( dot( normalWs, lDir ) ), saturate( dot( normalWs, lDir ) * 0.65 + 0.35 ), isViewmodelReceiver ? 0.75 : 0.0 ) : saturate( dot( normalWs, lDir ) );
+		float fallDistSq = isNear ? max( dist * dist, isViewmodelReceiver ? 24.0 : 80.0 ) : max( dist * dist, 120.0 );
+		float win = saturate( 1.0 - dist / radius );
+		float atten = ( 1.0 / ( 1.0 + fallDistSq / ( radius * radius * 0.065 ) ) ) * win * win;
+		float3 energy = ptRgb * ( atten * ( isNear ? 0.75 : 1.45 ) );
+
+		if ( traceShadows && !isViewmodelReceiver && dist > 8.0 )
+		{
+			float pull = min( 6.0, dist * 0.25 );
+			if ( TraceBvhAnyHitAlpha( origin, lDir, max( dist - pull, 1.0 ) ) )
+				continue;
+		}
+
+		float3 contrib = energy * ndotl;
+		accum += contrib;
+		float cw = Luma( contrib );
+		outDomDir += lDir * cw;
+		outDomWeight += cw;
+		if ( EnablePbrMaterials != 0 && SpecularStrength > 0.001 )
+			outSpecRgb += energy * EvalGgxFresnelRgb( normalWs, viewDir, lDir, roughness, specF0 );
+	}
+
+	return SoftClampLuma( accum, 14.0 );
+}
+
+// Evaluates continuous analytic emissive LineRenderer beams (physgun, toolgun, laser/workshop beams)
+// by finding the single closest point per beam polyline — zero beaded point dots or joint seams,
+// continuous BVH-shadowed diffuse ribbon and GGX specular strip!
+float3 EvalBeamLights( float3 pos, float3 origin, float3 normalWs, float3 viewDir, float roughness, float3 specF0, bool traceShadows, bool isViewmodelReceiver, inout float3 outSpecRgb, inout float3 outDomDir, inout float outDomWeight )
+{
+	if ( EnableEmissiveLights == 0 || EmissiveStrength <= 0.001 )
+		return 0.0;
+	int segCount = clamp( BeamSegmentCount, 0, 16 );
+	if ( segCount <= 0 )
+		return 0.0;
+
+	float3 accum = 0.0;
+	int curId = -1;
+	float bestDist = 1e20;
+	float3 bestQ = 0.0;
+	float3 bestRgb = 0.0;
+	float bestRad = 0.0;
+
+	[loop]
+	for ( int i = 0; i <= segCount; i++ )
+	{
+		int segId = -2;
+		float3 a = 0.0, b = 0.0, rgb = 0.0;
+		float rad = 0.0;
+		if ( i < segCount )
+		{
+			float4 s0 = g_BeamSegments[i * 3 + 0];
+			float4 s1 = g_BeamSegments[i * 3 + 1];
+			float4 s2 = g_BeamSegments[i * 3 + 2];
+			a = s0.xyz;
+			b = s1.xyz;
+			rad = max( s0.w, 64.0 );
+			rgb = max( s2.rgb, 0.0 ) * EmissiveStrength;
+			segId = (int)( s2.w + 0.5 );
+		}
+
+		// Flush the previous continuous beam when beamId advances (or at loop end).
+		if ( curId >= 0 && segId != curId )
+		{
+			if ( bestDist < bestRad )
+			{
+				float3 toLight = bestQ - pos;
+				float3 lDir = bestDist > 1e-3 ? ( toLight / bestDist ) : normalWs;
+				float ndotl = isViewmodelReceiver
+					? saturate( dot( normalWs, lDir ) * 0.65 + 0.35 )
+					: saturate( dot( normalWs, lDir ) );
+				if ( ndotl > 0.005 )
+				{
+					bool occluded = false;
+					if ( traceShadows && !isViewmodelReceiver && bestDist > 8.0 )
+					{
+						float pull = min( 6.0, bestDist * 0.25 );
+						occluded = TraceBvhAnyHitAlpha( origin, lDir, max( bestDist - pull, 1.0 ) );
+					}
+					if ( !occluded )
+					{
+						float win = saturate( 1.0 - bestDist / bestRad );
+						// Smooth cylindrical/line-source falloff (continuous along the entire beam).
+						float atten = ( 22.0 / ( bestDist + 22.0 ) ) * win * win;
+						float3 energy = bestRgb * ( atten * ( isViewmodelReceiver ? 0.55 : 0.95 ) );
+						float3 contrib = energy * ndotl;
+						accum += contrib;
+						float cw = Luma( contrib );
+						outDomDir += lDir * cw;
+						outDomWeight += cw;
+						if ( EnablePbrMaterials != 0 && SpecularStrength > 0.001 )
+							outSpecRgb += energy * EvalGgxFresnelRgb( normalWs, viewDir, lDir, roughness, specF0 );
+					}
+				}
+			}
+			bestDist = 1e20;
+		}
+
+		if ( i < segCount )
+		{
+			curId = segId;
+			float3 ab = b - a;
+			float abLenSq = max( dot( ab, ab ), 1e-4 );
+			float bt = saturate( dot( pos - a, ab ) / abLenSq );
+			float3 q = a + ab * bt;
+			float d = length( q - pos );
+			if ( d < bestDist )
+			{
+				bestDist = d;
+				bestQ = q;
+				bestRgb = rgb;
+				bestRad = rad;
+			}
+		}
+	}
+
+	return SoftClampLuma( accum, 6.0 );
+}
+
+float3 EvalDynamicLights( float3 pos, float3 origin, float3 normalWs, float3 viewDir, float roughness, bool traceShadows, bool checkDynShadows, bool isDynamicSurface, inout float outSpec )
+{
+	float3 dummySpecRgb;
+	float3 dummyDir;
+	float dummyW;
+	return EvalDynamicLightsEx( pos, origin, normalWs, viewDir, roughness, float3( 0.04, 0.04, 0.04 ), traceShadows, checkDynShadows, isDynamicSurface, dummySpecRgb, dummyDir, dummyW );
 }
 
 // Deterministic 12-ray BVH lighting probe right at the camera/viewmodel position (runs on 1 thread total!).
@@ -465,18 +972,11 @@ float3 EvalDynamicLights( float3 pos, float3 origin, float3 normalWs, float3 vie
 void ComputeViewmodelProbe( float3 sunDir )
 {
 	float3 camFwd = normalize( g_vCameraDirWs.xyz );
-	float3 vmPos = g_vCameraPositionWs;
-	if ( TraceBvhAnyHitAlpha( g_vCameraPositionWs, camFwd, 20.0 ) )
-	{
-		Bvh::Hit fwdHit;
-		uint fwdTri;
-		if ( TraceBvhAlphaTested( g_vCameraPositionWs, camFwd, 20.0, fwdHit, fwdTri, false ) )
-			vmPos = g_vCameraPositionWs + camFwd * max( fwdHit.Distance * 0.5, 1.0 );
-		else
-			vmPos = g_vCameraPositionWs + camFwd * 12.0;
-	}
-	else
-		vmPos = g_vCameraPositionWs + camFwd * 12.0;
+	float3 vmPos = g_vCameraPositionWs + camFwd * 12.0;
+	Bvh::Hit fwdHit;
+	uint fwdTri;
+	if ( TraceBvhAlphaTested( g_vCameraPositionWs, camFwd, 20.0, fwdHit, fwdTri, false ) )
+		vmPos = g_vCameraPositionWs + camFwd * max( fwdHit.Distance * 0.5, 1.0 );
 
 	float vmSunVis = TraceBvhAnyHitAlpha( vmPos, sunDir, 40000.0 ) ? 0.0 : 1.0;
 
@@ -544,7 +1044,7 @@ void ComputeViewmodelProbe( float3 sunDir )
 	float vmSkyVis = skyHits / float( VM_RAYS );
 
 	float3 vmDyn = 0.0;
-	int dlCount = clamp( DynamicLightCount, 0, 128 );
+	int dlCount = clamp( DynamicLightCount, 0, 256 );
 	[loop]
 	for ( int i = 0; i < dlCount; i++ )
 	{
@@ -607,7 +1107,7 @@ void ComputeViewmodelProbe( float3 sunDir )
 // Reconstruct smooth world-space normal strictly inside the viewmodel overlay depth slice [0.99..1.0].
 float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 {
-	if ( NormalsTextureIndex != -1 )
+	if ( HasNormalsGBuffer != 0 )
 	{
 		float4 gn = Normals::Load( px );
 		if ( gn.a >= 0.5 && all( isfinite( gn.xy ) ) )
@@ -693,6 +1193,8 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 		OutMat[id.xy] = float4( 0.75, 0.0, 0.0, -1.0 );
 		OutAlbedo[id.xy] = 0.0;
 		OutShadowPenumbra[id.xy] = float4( 1.0, -1.0, -1.0, -1.0 );
+		OutDomLight[id.xy] = 0.0;
+		OutSpec[id.xy] = 0.0;
 		OutVmTrace[id.xy] = float4( 0.0, 0.0, 0.0, -1.0 );
 		OutMoments[id.xy] = 0.0;
 		return;
@@ -712,6 +1214,8 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 		OutMat[id.xy] = float4( 0.75, 0.0, 0.0, -1.0 );
 		OutAlbedo[id.xy] = 0.0;
 		OutShadowPenumbra[id.xy] = float4( 1.0, -1.0, -1.0, -1.0 );
+		OutDomLight[id.xy] = 0.0;
+		OutSpec[id.xy] = 0.0;
 		OutVmTrace[id.xy] = float4( 0.0, 0.0, 0.0, -1.0 );
 		OutMoments[id.xy] = 0.0;
 		return;
@@ -730,6 +1234,8 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 		OutMat[id.xy] = float4( 0.75, 0.0, 0.0, -1.0 );
 		OutAlbedo[id.xy] = 0.0;
 		OutShadowPenumbra[id.xy] = float4( 1.0, -1.0, -1.0, -1.0 );
+		OutDomLight[id.xy] = 0.0;
+		OutSpec[id.xy] = 0.0;
 		OutMoments[id.xy] = 0.0;
 
 		float3 vmPos = Depth::GetWorldPosition( float2( px ) + 0.5 );
@@ -743,19 +1249,12 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 		}
 
 		// Clamp trace origin behind any close wall so peeking right into geometry doesn't start inside the wall.
-		float3 vmOrigin = vmPos;
 		float3 vmN = SafeVmNormal( px, maxPx, vmPos, vmViewDir );
-		if ( TraceBvhAnyHitAlpha( g_vCameraPositionWs, -vmViewDir, vmDist ) )
-		{
-			Bvh::Hit wh;
-			uint wTri;
-			if ( TraceBvhAlphaTested( g_vCameraPositionWs, -vmViewDir, vmDist, wh, wTri, false ) )
-				vmOrigin = g_vCameraPositionWs - vmViewDir * max( wh.Distance - 1.5, 1.0 );
-		}
-		else
-		{
-			vmOrigin = vmPos + vmN * 0.6;
-		}
+		float3 vmOrigin = vmPos + vmN * 0.6;
+		Bvh::Hit wh;
+		uint wTri;
+		if ( TraceBvhAlphaTested( g_vCameraPositionWs, -vmViewDir, vmDist, wh, wTri, false ) )
+			vmOrigin = g_vCameraPositionWs - vmViewDir * max( wh.Distance - 1.5, 1.0 );
 
 		float3 vmSunDir = normalize( SunDirection );
 		float3 st, sb;
@@ -777,18 +1276,30 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 
 		float vmNdotL = saturate( dot( vmN, vmSunDir ) );
 		float vmSpec = 0.0;
+		float vmRough = 0.45;
+		if ( HasNormalsGBuffer != 0 )
+		{
+			float4 vmGn = Normals::Load( px );
+			if ( vmGn.a >= 0.5 && isfinite( vmGn.z ) )
+				vmRough = clamp( vmGn.z * RoughnessScale, 0.04, 0.98 );
+		}
 		// Check static BVH shadows for dynamic lights (skip player capsule/self-body so hands never self-shadow).
-		float3 vmDyn = EvalDynamicLights( vmOrigin, vmOrigin, vmN, vmViewDir, 0.45, true, false, true, vmSpec );
-		vmDyn = SoftClampLuma( vmDyn * 0.72, 2.4 );
+		// Pure diffuse + SSS here; full-res Cook-Torrance Fresnel+GGX specular & metallic sheen run in softrt.shader
+		// using exact full-res viewmodel normal-mapped normals & authored roughness.
+		float3 vmDyn = EvalDynamicLights( vmOrigin, vmOrigin, vmN, vmViewDir, vmRough, true, false, true, vmSpec );
+		float3 vmEmSpecRgb = 0.0; float3 vmEmDir = 0.0; float vmEmW = 0.0;
+		float3 vmF0 = float3( 0.04, 0.04, 0.04 );
+		vmDyn += EvalEmissiveLights( vmOrigin, vmOrigin, vmN, vmViewDir, vmRough, vmF0, false, true, vmEmSpecRgb, vmEmDir, vmEmW );
+		vmDyn += EvalParticleLights( vmOrigin, vmOrigin, vmN, vmViewDir, vmRough, vmF0, false, true, vmEmSpecRgb, vmEmDir, vmEmW );
+		vmDyn += EvalBeamLights( vmOrigin, vmOrigin, vmN, vmViewDir, vmRough, vmF0, false, true, vmEmSpecRgb, vmEmDir, vmEmW );
+		vmDyn = SoftClampLuma( vmDyn * 0.72, 2.8 );
 
-		// Balanced per-pixel direct sun + dynamic lights + subtle terminator SSS wrap (never blows out skin outside!).
-		float3 vmDirect = SunColor * ( vmSunVis * lerp( 0.05, 0.66, vmNdotL ) ) + vmDyn;
+		float3 vmDirect = SunColor * ( vmSunVis * lerp( 0.04, 0.65, vmNdotL ) ) + vmDyn;
 		if ( EnableSSS != 0 && SssStrength > 0.001 && vmNdotL > 0.0 && vmNdotL < 0.65 )
 		{
 			float vmTerm = saturate( 1.0 - abs( vmNdotL - 0.22 ) * 3.0 );
 			vmDirect += SunColor * float3( 1.0, 0.36, 0.20 ) * ( vmSunVis * vmTerm * SssStrength * 0.08 );
 		}
-		vmDirect += float3( 0.95, 0.95, 0.95 ) * min( vmSpec * SpecularStrength * 0.14, 0.45 );
 
 		OutVmTrace[id.xy] = float4( max( vmDirect, 0.0 ), vmSunVis );
 		return;
@@ -831,7 +1342,7 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 			matched = false;
 		}
 	}
-	if ( matched && hitIsFoliage && pHit.Distance < camDist - 1.0 && NormalsTextureIndex != -1 )
+	if ( matched && hitIsFoliage && pHit.Distance < camDist - 1.0 && HasNormalsGBuffer != 0 )
 	{
 		float4 gnCheck = Normals::Load( px );
 		if ( gnCheck.a >= 0.5 && all( isfinite( gnCheck.xy ) ) )
@@ -853,10 +1364,23 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 	{
 		float dynR, dynM, dynE;
 		SampleDynMaterial( dynMatId, dynBary, dynUv, dynTint, triAlbedo, dynR, dynM, dynE );
-		// Recover albedo/metalness for external metallic props without forcing noisy mirror reflections or unmasked emission.
+		// Recover albedo/metalness for external metallic props and read authored roughness from G-buffer when available.
 		pMetal = dynM;
-		pRough = 0.75;
-		pEmissive = 0.0;
+		pRough = clamp( dynR * RoughnessScale, 0.04, 0.98 );
+		if ( HasNormalsGBuffer != 0 )
+		{
+			float4 dynGn = Normals::Load( px );
+			if ( dynGn.a >= 0.5 && isfinite( dynGn.z ) )
+				pRough = clamp( dynGn.z * RoughnessScale, 0.04, 0.98 );
+		}
+		pEmissive = dynE;
+	}
+	else if ( !matched && HasNormalsGBuffer != 0 )
+	{
+		// Dynamic objects without a BLAS match still carry authored roughness in Borealis's Normals G-buffer!
+		float4 dynGn = Normals::Load( px );
+		if ( dynGn.a >= 0.5 && isfinite( dynGn.z ) )
+			pRough = clamp( dynGn.z * RoughnessScale, 0.04, 0.98 );
 	}
 	else if ( matched )
 	{
@@ -895,6 +1419,8 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 			OutAlbedo[id.xy] = 0.0;
 		}
 		OutShadowPenumbra[id.xy] = float4( 1.0, -1.0, -1.0, -1.0 );
+		OutDomLight[id.xy] = 0.0;
+		OutSpec[id.xy] = 0.0;
 		OutDirect[id.xy] = 0.0;
 		OutMoments[id.xy] = float4( 0.0, 0.0, 1.0, 0.0 );
 		return;
@@ -905,18 +1431,21 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 	float waterT;
 	float3 waterPos;
 	float waveZ;
-	// 1. Opaque WaterBody meshes write their displaced 3D wave crests/troughs into DepthChain (not in BVH).
+	bool preserveWave = false;
+	bool preservePlane = false;
+	// 1. Opaque WaterBody & custom ocean/wave meshes write their displaced 3D crests/troughs into DepthChain (not in BVH).
 	//    Detecting them directly via the wave-height band eliminates wave-crest contour rings & comb striping!
-	bool inWaveBand = PointInWaterWaveBand( worldPos, waveZ );
+	bool inWaveBand = PointInWaterWaveBand( worldPos, waveZ, preserveWave );
 	bool isWaveWater = false;
-	if ( inWaveBand && ( !hasBvhHit || pHit.Distance > camDist + 4.0 ) )
+	if ( inWaveBand && !isDynHit && ( !hasBvhHit || pHit.Distance > camDist + 1.5 ) )
 	{
 		float3 waveN = SafeNormal( px, maxPx, viewDir );
-		isWaveWater = waveN.z > 0.55;
+		isWaveWater = preserveWave || waveN.z > 0.15;
 	}
 	// 2. Fallback camera-ray plane intersection for translucent water that skips DepthChain.
-	bool isPlaneWater = !isWaveWater && IntersectWaterPlane( g_vCameraPositionWs, -viewDir, camDist, waterT, waterPos );
+	bool isPlaneWater = !isWaveWater && IntersectWaterPlane( g_vCameraPositionWs, -viewDir, camDist, waterT, waterPos, preservePlane );
 	bool isWater = isWaveWater || isPlaneWater;
+	bool preserveShaderWater = isWaveWater ? preserveWave : preservePlane;
 	float waterDepth = isWaveWater
 		? ( hasBvhHit ? max( 0.0, pHit.Distance - camDist ) : 48.0 )
 		: ( isPlaneWater ? max( 0.0, camDist - waterT ) : 0.0 );
@@ -924,7 +1453,7 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 	// A mismatched static wall sitting BEHIND a thin LOD1 bush card stays matKind = 1.0 so it never flips into
 	// bright washed-out wrapped dynamic lighting (the giant triangular decal bands behind bushes)!
 	bool isDynamicSurface = isDynHit || !hasBvhHit || pHit.Distance > camDist + max( 16.0, camDist * 0.06 );
-	float matKind = isWater ? ( 2.0 + saturate( waterDepth / 20.0 ) ) : ( isDynamicSurface ? 0.0 : 1.0 );
+	float matKind = isWater ? ( preserveShaderWater ? 4.0 : ( 2.0 + saturate( waterDepth / 20.0 ) ) ) : ( isDynamicSurface ? 0.0 : 1.0 );
 	if ( isWater )
 	{
 		if ( isPlaneWater )
@@ -1004,12 +1533,59 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 			sunBlocked = true;
 		}
 
-		Bvh::Hit shHit;
-		uint shTri;
-		if ( TraceBvhAlphaTested( origin, sunRay, blockerDist, shHit, shTri, false ) )
+		bool sscsBlocked = false;
+		if ( !sunBlocked && matKind >= 0.5 && camDist < 1800.0 && dW > 0u && dH > 0u )
 		{
-			blockerDist = min( blockerDist, shHit.Distance );
-			sunBlocked = true;
+			// 8-tap Screen-Space Contact Shadows (SSCS): catches fine near-field occluders (steps, rails,
+			// lips, doorframes) in depth space and skips the 2.3M-tri BVH sun ray when occluded.
+			float3 relBase = worldPos - g_vCameraPositionWs;
+			[unroll]
+			for ( int ci = 0; ci < 8; ci++ )
+			{
+				float fracT = ( float( ci ) + 0.5 ) * ( 1.0 / 8.0 );
+				float ct = lerp( 2.0, 26.0, fracT * fracT );
+				float3 sampleRel = relBase + sunRay * ct;
+				float4 clip = mul( g_matWorldToProjection, float4( sampleRel, 1.0 ) );
+				if ( clip.w <= 0.001 )
+					continue;
+				float2 cNdc = clip.xy / clip.w;
+				float2 cUv = float2( cNdc.x * 0.5 + 0.5, 0.5 - cNdc.y * 0.5 );
+				if ( any( cUv < 0.0 ) || any( cUv > 1.0 ) )
+					break;
+				int2 cPx = clamp( int2( cUv * float2( dW, dH ) ), int2( 0, 0 ), maxPx );
+				float cRawZ = g_tDepthChain.Load( int3( cPx, 0 ) ).r;
+				if ( cRawZ <= 0.0 || cRawZ > 0.99 )
+					continue;
+				float3 dPos = Depth::GetWorldPosition( float2( cPx ) + 0.5 );
+				float sDist = dot( sampleRel, g_vCameraDirWs.xyz );
+				float dDist = dot( dPos - g_vCameraPositionWs, g_vCameraDirWs.xyz );
+				float diff = sDist - dDist;
+				if ( diff > 0.55 && diff < 7.0 )
+				{
+					sscsBlocked = true;
+					sunBlocked = true;
+					blockerDist = min( blockerDist, ct );
+					break;
+				}
+			}
+		}
+
+		if ( !sscsBlocked )
+		{
+			if ( ContactHardening != 0 )
+			{
+				Bvh::Hit shHit;
+				uint shTri;
+				if ( TraceBvhAlphaTested( origin, sunRay, blockerDist, shHit, shTri, false ) )
+				{
+					blockerDist = min( blockerDist, shHit.Distance );
+					sunBlocked = true;
+				}
+			}
+			else if ( TraceBvhAnyHitAlpha( origin, sunRay, blockerDist ) )
+			{
+				sunBlocked = true;
+			}
 		}
 
 		sunVis = sunBlocked ? ( isFoliage ? 0.22 : 0.0 ) : 1.0;
@@ -1022,8 +1598,23 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 		? saturate( ( blockerDist - 4.0 ) / max( 260.0 / max( SunRadius / 0.02, 0.25 ), 24.0 ) )
 		: 1.0;
 
-	// 2. Real BVH ray-traced dynamic lights (flashlight, physgun, muzzle flashes, lamps) + GGX specular
-	float3 directDyn = EvalDynamicLights( worldPos, origin, shadingN, viewDir, pRough, true, true, matKind < 0.5, specAccum );
+	// 2. Real BVH ray-traced dynamic lights (flashlight, physgun, muzzle flashes, lamps) + GGX specular.
+	//    Shade diffuse with smooth geometric normalWs and emit shadowed dominant light direction so
+	//    composite's full-res relief pass computes razor-sharp normal-map diffuse, Cook-Torrance Fresnel+GGX
+	//    specular, and parallax self-shadowing with zero leakage from blocked lights behind walls!
+	float3 domDynDir;
+	float domDynWeight;
+	float3 specF0 = ( matched || ( isDynHit && dynAllowMat ) )
+		? lerp( float3( 0.04, 0.04, 0.04 ), max( triAlbedo, float3( 0.04, 0.04, 0.04 ) ), pMetal )
+		: lerp( float3( 0.04, 0.04, 0.04 ), float3( 0.42, 0.42, 0.42 ), pMetal );
+	float3 specRgb;
+	uint primaryTileBase = ( ( id.y >> 4 ) * (uint)max( (int)TileParams.z, 1 ) + ( id.x >> 4 ) ) * 32u;
+	float3 directDyn = EvalDynamicLightsEx( worldPos, origin, normalWs, viewDir, pRough, specF0, true, true, matKind < 0.5, specRgb, domDynDir, domDynWeight, true, primaryTileBase );
+	directDyn += EvalEmissiveLights( worldPos, origin, normalWs, viewDir, pRough, specF0, true, false, specRgb, domDynDir, domDynWeight );
+	directDyn += EvalParticleLights( worldPos, origin, normalWs, viewDir, pRough, specF0, true, false, specRgb, domDynDir, domDynWeight );
+	directDyn += EvalBeamLights( worldPos, origin, normalWs, viewDir, pRough, specF0, true, false, specRgb, domDynDir, domDynWeight );
+	float3 normDomDir = domDynWeight > 1e-4 ? ( domDynDir / domDynWeight ) : 0.0;
+	float4 domLightNow = float4( normDomDir, min( domDynWeight, 64.0 ) );
 
 	// 2b. Subsurface scattering (SSS): backlit chlorophyll sun transmission on foliage/grass/leaves
 	//     and subtle warm translucent wrap on dynamic skin/characters.
@@ -1049,46 +1640,76 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 
 	// Apply per-texel material AO to specular highlights for grounded micro-crevice shading.
 	if ( !isWater && matched )
-		specAccum *= lerp( 0.35, 1.0, pAo );
-
-	// 2c. Real short-range Ray-Traced Ambient Occlusion (RTAO) across static alpha-tested BVH + live dynamic meshes!
-	float rtao = 1.0;
-	if ( EnableRTAO != 0 && !isWater && camDist < 3500.0 )
 	{
-		int aoCount = camDist > 1200.0 ? 1 : clamp( AoRays, 1, 4 );
-		float aoRad = max( AoRadius, 12.0 );
-		float3 at, ab;
-		BuildBasis( normalWs, at, ab );
-		float aoBasePhi = rndC * ( 2.0 * SOFTRT_PI );
-		float aoSum = 0.0;
-
-		[loop]
-		for ( int ai = 0; ai < aoCount; ai++ )
-		{
-			float au = ( float( ai ) + Ign( id.xy + uint2( uint( ai ) * 19u, uint( ai ) * 7u ), frameIdx + 37.0 + float( ai ) * 13.0 ) ) / float( aoCount );
-			float aphi = aoBasePhi + float( ai ) * SOFTRT_GOLDEN;
-			float asinT = sqrt( saturate( au ) );
-			float acosT = sqrt( saturate( 1.0 - au ) );
-			float3 adir = normalize( at * ( cos( aphi ) * asinT ) + ab * ( sin( aphi ) * asinT ) + normalWs * acosT );
-
-			float bestAoT = aoRad;
-			Bvh::Hit aoHit;
-			uint aoTri;
-			if ( TraceBvhAlphaTested( origin, adir, bestAoT, aoHit, aoTri, false ) )
-				bestAoT = min( bestAoT, aoHit.Distance );
-			if ( EnableDynamicShadows != 0 && HasDynScene != 0 )
-				TraceDynClosestDist( origin, adir, matKind < 0.5 ? 2.5 : 0.5, bestAoT );
-			else if ( matKind >= 0.5 && RayHitsPlayerCapsule( origin, adir, bestAoT, false ) )
-				bestAoT = min( bestAoT, aoRad * 0.4 );
-
-			float normT = saturate( bestAoT / aoRad );
-			aoSum += smoothstep( 0.0, 1.0, normT );
-		}
-
-		rtao = aoSum / float( aoCount );
-		if ( matched )
-			rtao *= lerp( 0.65, 1.0, pAo );
+		float specAo = lerp( 0.35, 1.0, pAo );
+		specAccum *= specAo;
+		specRgb *= specAo;
 	}
+
+	// Pre-gather temporal history before RTAO so alternating-pixel checkerboard AO reuses valid history cleanly
+	// (and skips loading PrevGi completely when ReSTIR handles GI!).
+	float4 pGi = 0.0;
+	float4 pSun = 0.0;
+	float4 pDirect = 0.0;
+	float4 pMom = 0.0;
+	bool hasPrevHist = false;
+	if ( UseTemporal != 0 )
+	{
+		float2 pxBias = ( float2( px ) + 0.5 ) - uv * float2( dW, dH );
+		float3 prevSs = ReprojectFromLastFrameSs( worldPos );
+		float2 prevUv = ( prevSs.xy - pxBias ) * g_vInvViewportSize;
+		if ( all( isfinite( prevUv ) ) && all( prevUv >= 0.0 ) && all( prevUv <= 1.0 ) && prevSs.z >= 0.0 && prevSs.z <= 1.0 )
+		{
+			float2 pPos = prevUv * float2( outW, outH ) - 0.5;
+			float2 pFloor = floor( pPos );
+			float2 pFrac = pPos - pFloor;
+			int2 maxOut = int2( outW, outH ) - 1;
+			float maxDz = max( 4.0, linDepth * 0.06 );
+			float sigmaZ = max( 2.0, linDepth * 0.03 );
+			float wSum = 0.0;
+			[unroll]
+			for ( int oy = 0; oy < 2; oy++ )
+			{
+				[unroll]
+				for ( int ox = 0; ox < 2; ox++ )
+				{
+					int2 tc = int2( pFloor ) + int2( ox, oy );
+					if ( any( tc < 0 ) || any( tc > maxOut ) )
+						continue;
+					float4 tNorm = PrevNormal.Load( int3( tc, 0 ) );
+					if ( tNorm.w <= 0.0 )
+						continue;
+					float nDot = dot( normalize( tNorm.xyz ), normalWs );
+					float dZ = abs( tNorm.w - linDepth );
+					if ( nDot <= 0.90 || dZ > maxDz )
+						continue;
+					float bw = ( ox == 0 ? ( 1.0 - pFrac.x ) : pFrac.x ) * ( oy == 0 ? ( 1.0 - pFrac.y ) : pFrac.y );
+					float w = bw * exp( -dZ / sigmaZ ) * pow( saturate( nDot ), 4.0 );
+					if ( w <= 1e-5 )
+						continue;
+					if ( EnableReSTIR == 0 )
+						pGi += PrevGi.Load( int3( tc, 0 ) ) * w;
+					pSun += PrevSun.Load( int3( tc, 0 ) ) * w;
+					pDirect += PrevDirect.Load( int3( tc, 0 ) ) * w;
+					pMom += PrevMoments.Load( int3( tc, 0 ) ) * w;
+					wSum += w;
+				}
+			}
+			if ( wSum > 1e-4 )
+			{
+				float invW = 1.0 / wSum;
+				pGi *= invW;
+				pSun *= invW;
+				pDirect *= invW;
+				pMom *= invW;
+				hasPrevHist = true;
+			}
+		}
+	}
+
+	// RTAO runs in its own lean standalone pass (softrt_rtao_cs); pass pAo through OutDirect.a!
+	float rtao = matched ? pAo : 1.0;
+	bool tracedAoThisFrame = false;
 
 	// 3. Real BVH multi-bounce cosine-weighted hemisphere GI + sky visibility (skipped when ReSTIR GI handles Pass 1b/1c!)
 	float3 giAccum = 0.0;
@@ -1140,13 +1761,13 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 						bounce += hitAlbedo * ( hitE * 2.2 );
 
 					if ( hitNdotL > 0.01 && !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, sunDir, 10000.0 ) )
-						bounce += hitAlbedo * SunColor * ( hitNdotL * ( bi == 0 ? 0.85 : 0.32 ) );
+						bounce += hitAlbedo * SunColor * ( hitNdotL * 0.85 );
 
-					if ( DynamicLightCount > 0 && bi < 2 )
+					if ( DynamicLightCount > 0 )
 					{
 						float dummySpec = 0.0;
-						float3 dynBounce = EvalDynamicLights( hitPos, hitPos + hitN * 1.5, hitN, -curDir, hitR, true, false, false, dummySpec ) * ( bi == 0 ? 0.4 : 0.22 );
-						bounce += hitAlbedo * SoftClampLuma( dynBounce, 0.85 );
+						float3 dynBounce = EvalDynamicLights( hitPos, hitPos + hitN * 1.5, hitN, -curDir, hitR, true, false, false, dummySpec ) * ( bi == 0 ? 0.55 : 0.48 );
+						bounce += hitAlbedo * SoftClampLuma( dynBounce, 2.0 );
 					}
 
 					if ( bi == bounces - 1 )
@@ -1155,13 +1776,14 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 						// so fully-enclosed interiors never glow with unconditional horizon-tinted ambient!
 						float3 skyRayDir = normalize( hitN * 0.35 + float3( 0.0, 0.0, 1.0 ) );
 						if ( !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, skyRayDir, 1500.0 ) )
-							bounce += hitAlbedo * lerp( SkyHorizon, SkyZenith, 0.5 ) * ( bi == 0 ? 0.25 : 0.16 );
+							bounce += hitAlbedo * lerp( SkyHorizon, SkyZenith, 0.5 ) * 0.20;
 					}
 
-					float bCap = bi == 0 ? MaxBounceLuminance : max( MaxBounceLuminance * 0.65, 0.25 );
-					pathRad += throughput * SoftClampLuma( bounce, bCap );
-					throughput *= hitAlbedo * lerp( 0.65, 0.30, hitM );
-					if ( bi == bounces - 1 || max( throughput.r, max( throughput.g, throughput.b ) ) < 0.04 )
+					pathRad += throughput * SoftClampLuma( bounce, MaxBounceLuminance );
+					// Preserve physical cosine-weighted Lambertian throughput (capped below 1.0 for stability)
+					// instead of choking by 0.65 per bounce, which killed bounces 2-4 to near zero.
+					throughput *= min( hitAlbedo, 0.90 ) * lerp( 0.96, 0.30, hitM );
+					if ( bi == bounces - 1 || max( throughput.r, max( throughput.g, throughput.b ) ) < 0.012 )
 						break;
 
 					float br1 = Hash01( id.xy, seed + 503u + uint( i * 17 + bi ) * 97u );
@@ -1201,48 +1823,32 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 	float m2 = giLum * giLum;
 	float histLen = 1.0;
 
-	if ( UseTemporal != 0 )
+	if ( hasPrevHist )
 	{
-		// ReprojectFromLastFrameSs returns screen-pixel coords [0..ViewportSize] (RenderView.cs:FillViewportConstants), NOT NDC!
-		float3 prevSs = ReprojectFromLastFrameSs( worldPos );
-		float2 prevUv = prevSs.xy * g_vInvViewportSize;
-		if ( all( isfinite( prevUv ) ) && all( prevUv >= 0.0 ) && all( prevUv <= 1.0 ) && prevSs.z >= 0.0 && prevSs.z <= 1.0 )
-		{
-			int2 pCoord = clamp( int2( prevUv * float2( outW, outH ) ), int2( 0, 0 ), int2( outW, outH ) - 1 );
-			float4 pNorm = PrevNormal.Load( int3( pCoord, 0 ) );
-			if ( pNorm.w > 0.0 && dot( pNorm.xyz, normalWs ) > 0.85 && abs( pNorm.w - linDepth ) <= max( 8.0, linDepth * 0.12 ) )
-			{
-				float4 pGi = PrevGi.SampleLevel( g_sBilinearClamp, prevUv, 0 );
-				float4 pSun = PrevSun.SampleLevel( g_sBilinearClamp, prevUv, 0 );
-				float4 pDirect = PrevDirect.SampleLevel( g_sBilinearClamp, prevUv, 0 );
-				float4 pMom = PrevMoments.SampleLevel( g_sBilinearClamp, prevUv, 0 );
+		histLen = min( pMom.z + 1.0, 32.0 );
+		float aGi = max( clamp( TemporalAlpha, 0.04, 1.0 ), 1.0 / histLen );
+		float aMom = max( 0.2, 1.0 / histLen );
 
-				histLen = min( pMom.z + 1.0, 32.0 );
-				float aGi = max( clamp( TemporalAlpha, 0.04, 1.0 ), 1.0 / histLen );
-				float aMom = max( 0.2, 1.0 / histLen );
+		// Fast reaction when dynamic lights flip sharply (prevents flashlight ghost trails).
+		float histLum = Luma( pDirect.rgb );
+		float dynDelta = abs( dynLum - histLum ) / max( max( dynLum, histLum ), 0.25 );
+		dynDelta = abs( dynLum - histLum ) < 0.06 ? 0.0 : dynDelta; // dead-band: dark noise is not a jump
+		float aDir = dynDelta > 0.30 ? clamp( lerp( 0.65, 1.0, saturate( dynDelta ) ), 0.55, 1.0 ) : max( 0.12, 1.0 / histLen );
+		if ( dynLum < histLum * 0.45 && ( histLum - dynLum ) > 0.01 )
+			aDir = max( aDir, 0.80 );
 
-				// Fast reaction when dynamic lights flip sharply (prevents flashlight ghost trails).
-					// Compare the raw sample against the ACCUMULATED history luma, not last frame's raw
-					// sample: in dark scenes two raw 2-spp samples differ by noise alone, which re-triggered
-					// the fast path every frame -> direct light never accumulated -> permanent half-res
-					// noise blocks (the "severe pixelation in dark interiors" report).
-					float histLum = Luma( pDirect.rgb );
-					float dynDelta = abs( dynLum - histLum ) / max( max( dynLum, histLum ), 0.25 );
-					dynDelta = abs( dynLum - histLum ) < 0.06 ? 0.0 : dynDelta; // dead-band: dark noise is not a jump
-					float aDir = dynDelta > 0.30 ? clamp( lerp( 0.35, 0.90, saturate( dynDelta ) ), 0.25, 1.0 ) : max( 0.12, 1.0 / histLen );
+		if ( EnableReSTIR == 0 )
+			giNow = lerp( pGi, giNow, aGi );
+		float sunBlend = ( sunBlocked && ContactHardening != 0 ) ? lerp( 0.28, 0.08, penumbra ) : clamp( aGi, 0.06, 0.16 );
+		sunNow.r = lerp( pSun.r, sunNow.r, sunBlend );
+		sunNow.a = lerp( pSun.a, sunNow.a, 0.35 );
+		directNow.rgb = lerp( pDirect.rgb, directNow.rgb, aDir );
+		// Keep pAo in directNow.a so softrt_rtao_cs consumes it directly (zero extra RT).
+		directNow.a = rtao;
 
-				giNow = lerp( pGi, giNow, aGi );
-				float sunBlend = ( sunBlocked && ContactHardening != 0 ) ? lerp( 0.28, 0.08, penumbra ) : clamp( aGi, 0.06, 0.16 );
-				sunNow.r = lerp( pSun.r, sunNow.r, sunBlend );
-				sunNow.a = lerp( pSun.a, sunNow.a, 0.35 );
-				directNow.rgb = lerp( pDirect.rgb, directNow.rgb, aDir );
-				directNow.a = lerp( pDirect.a, directNow.a, max( 0.06, 1.0 / histLen ) );
-
-				float blendLum = Luma( giNow.rgb );
-				m1 = lerp( pMom.x, blendLum, aMom );
-				m2 = lerp( pMom.y, blendLum * blendLum, aMom );
-			}
-		}
+		float blendLum = Luma( giNow.rgb );
+		m1 = lerp( pMom.x, blendLum, aMom );
+		m2 = lerp( pMom.y, blendLum * blendLum, aMom );
 	}
 
 	if ( EnableReSTIR == 0 )
@@ -1267,4 +1873,6 @@ float3 SafeVmNormal( int2 px, int2 maxPx, float3 worldPos, float3 viewDir )
 		relMid = (float)pHit.Id;
 	}
 	OutShadowPenumbra[id.xy] = float4( penumbra, relMid, relHi, relLo );
+	OutDomLight[id.xy] = domLightNow;
+	OutSpec[id.xy] = float4( SoftClampLuma( max( specRgb, 0.0 ), 3.5 ) * SpecularStrength, 1.0 );
 }

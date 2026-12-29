@@ -1,8 +1,101 @@
 diff --git a/engine/Borealis.Backend/BackendDevice.cs b/engine/Borealis.Backend/BackendDevice.cs
-index c5edc21e1..abda0a525 100644
+index c5edc21e1..a32470b3f 100644
 --- a/engine/Borealis.Backend/BackendDevice.cs
 +++ b/engine/Borealis.Backend/BackendDevice.cs
-@@ -2433,6 +2433,21 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+@@ -1259,10 +1259,11 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+ 	}
+ 
+ 	/// <summary>
+-	/// Draw each aggregate fragment at the coarsest generated level within <see cref="LodPixels"/>. Configure before
+-	/// loading models so index pages reserve level space. Disable with <c>-no-lodgen</c>.
++	/// Draw each aggregate fragment at the coarsest generated level within <see cref="LodPixels"/>. Off by default
++	/// because unbounded runtime meshoptimizer simplification collapses thin/alpha-tested panels (chainlink fences)
++	/// and deforms static props; opt in with <c>-lodgen</c>. Authored model LODs remain active.
+ 	/// </summary>
+-	public bool GeneratedLods { get; set; } = !HasSwitch( "-no-lodgen" );
++	public bool GeneratedLods { get; set; } = HasSwitch( "-lodgen" );
+ 
+ 	/// <summary>
+ 	/// Whether resident meshes of models without LODs of their own get generated levels too, as aggregate fragments do (on);
+@@ -2164,12 +2165,15 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+ 	/// body's reflection reading the sky's cubemap) borrows it, and it goes with the worlds that hold it (their sky's). One not
+ 	/// loaded yet is loaded unheld (<see cref="UnheldMaterial"/>), so the first world to hold it and let go frees it.
+ 	/// </summary>
+-	public GpuTexture LoadedMaterialTexture( string material, string variable )
++	public GpuTexture LoadedMaterialTexture( string material, string variable ) =>
++		LoadedMaterialTexture( material, variable, pinStream: true );
++
++	internal GpuTexture LoadedMaterialTexture( string material, string variable, bool pinStream )
+ 	{
+ 		GpuMaterial loaded;
+ 		lock ( sharedMaterials ) sharedMaterials.TryGetValue( material, out loaded );
+ 		loaded ??= UnheldMaterial( material );
+-		return MaterialTexture( loaded, variable ) ?? FileTexture( material, loaded, variable );
++		return MaterialTexture( loaded, variable, pinStream ) ?? FileTexture( material, loaded, variable, pinStream );
+ 	}
+ 
+ 	/// <summary>
+@@ -2177,7 +2181,7 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+ 	/// not (a water material's caustics, which only the CPU reads): held with the material, as the textures its draws read
+ 	/// are, and whole, as it's used outside them. Null when the material names none for the variable.
+ 	/// </summary>
+-	GpuTexture FileTexture( string path, GpuMaterial material, string variable )
++	GpuTexture FileTexture( string path, GpuMaterial material, string variable, bool pinStream = true )
+ 	{
+ 		lock ( sharedMaterials )
+ 		{
+@@ -2186,8 +2190,8 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+ 			life.Read ??= new List<string>();
+ 			var held = life.Read.Contains( texturePath, StringComparer.OrdinalIgnoreCase );
+ 			if ( !held ) life.Read.Add( texturePath );
+-			var texture = held ? HeldTexture( texturePath ) : LoadOnce( texturePath, streamed: false, hold: true );
+-			if ( texture is BackendTexture { Stream: { } stream } ) stream.Pinned = true;
++			var texture = held ? HeldTexture( texturePath ) : LoadOnce( texturePath, streamed: !pinStream, hold: true );
++			if ( pinStream && texture is BackendTexture { Stream: { } stream } ) stream.Pinned = true;
+ 			return texture;
+ 		}
+ 	}
+@@ -2208,12 +2212,15 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+ 	}
+ 
+ 	/// <summary>A material's texture for a shader variable, or null (<see cref="MaterialTexture(string, string)"/>).</summary>
+-	public GpuTexture MaterialTexture( GpuMaterial material, string variable )
++	public GpuTexture MaterialTexture( GpuMaterial material, string variable ) =>
++		MaterialTexture( material, variable, pinStream: true );
++
++	internal GpuTexture MaterialTexture( GpuMaterial material, string variable, bool pinStream )
+ 	{
+ 		if ( material is not BackendMaterial m || !m.Textures.TryGetValue( variable, out var texture ) ) return null;
+ 
+-		// Used outside the material's draws, which are what ask for its mips
+-		if ( texture.Stream is { } stream ) stream.Pinned = true;
++		// Used outside the material's draws, which are what ask for its mips; callers that only sample GPU views pass pinStream: false.
++		if ( pinStream && texture.Stream is { } stream ) stream.Pinned = true;
+ 		return texture;
+ 	}
+ 
+@@ -2412,17 +2419,17 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
+ 	/// Find the named texture and acquire its view hold under one lock so a concurrent material change cannot invalidate
+ 	/// the result. Release path-loaded textures with <see cref="ReleaseViewHold"/>.
+ 	/// </summary>
+-	internal GpuTexture HoldMaterialTexture( string material, string variable, out bool held )
++	internal GpuTexture HoldMaterialTexture( string material, string variable, out bool held, bool pinStream = true )
+ 	{
+ 		held = false;
+ 
+ 		// Loaded first, outside the locks: a material not loaded yet reads its file
+-		if ( LoadedMaterialTexture( material, variable ) is null ) return null;
++		if ( LoadedMaterialTexture( material, variable, pinStream ) is null ) return null;
+ 		lock ( sharedMaterials )
+ 		{
+ 			lock ( loadedTextures )
+ 			{
+-				var texture = LoadedMaterialTexture( material, variable );
++				var texture = LoadedMaterialTexture( material, variable, pinStream );
+ 				if ( texture is not { IsValid: true } ) return null;
+ 				if ( texture is not BackendTexture { LoadedPath: { } path } ) return texture;
+ 				if ( !loadedTextures.TryGetValue( path, out var current ) || !ReferenceEquals( current, texture ) ) return null;
+@@ -2433,6 +2440,21 @@ public sealed partial class BackendDevice : GpuDevice, IDisposable, IShaderDrawe
  		}
  	}
  

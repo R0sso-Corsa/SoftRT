@@ -25,6 +25,18 @@ public sealed class SoftRTBvh : IDisposable
 
 	public static void SetBakedLightingDisabled( bool disabled ) => MapGeometry.SetBakedLightingDisabled( disabled );
 
+	/// <summary>
+	/// Keeps the scene sun and sky ambient alive strictly during Borealis's <c>TranslucentLayer</c>
+	/// (custom oceans, waves, foam, rivers, glass, particles) while masking them off during opaque &amp; viewmodel passes.
+	/// </summary>
+	public static void SetTranslucentSunOverride( bool suppressInOpaque, Color? translucentAmbient = null )
+	{
+		Borealis.ViewEnvironment.SuppressSunInOpaque = suppressInOpaque;
+		Borealis.ViewEnvironment.TranslucentAmbientOverride = translucentAmbient is { } c
+			? new Vector4( c.r, c.g, c.b, Math.Clamp( c.a, 0f, 1f ) )
+			: null;
+	}
+
 	static int? _savedSsrRatio;
 
 	/// <summary>
@@ -33,6 +45,7 @@ public sealed class SoftRTBvh : IDisposable
 	/// </summary>
 	public static void SetEngineSsrDisabled( bool disabled )
 	{
+		Borealis.ScreenSpaceReflectionsLayer.KeepNormalsTarget = disabled;
 		if ( disabled )
 		{
 			if ( _savedSsrRatio is null && ScreenSpaceReflectionsPass.DownsampleRatio != 0 )
@@ -49,6 +62,8 @@ public sealed class SoftRTBvh : IDisposable
 	}
 
 	static readonly HashSet<SceneLight> SuppressedLights = new();
+	static readonly List<(bool IsBaked, float Score, SceneLight Light)> _lightCandidates = new( 256 );
+	static readonly List<(float DistSq, bool IsBody, Vector4 Bounds, Vector4 Meta)> _waterCandidates = new( 32 );
 
 	/// <summary>
 	/// Returns the world-space direction pointing toward the active scene sun (<see cref="SceneDirectionalLight"/>), if any.
@@ -91,17 +106,24 @@ public sealed class SoftRTBvh : IDisposable
 	/// physgun, spawned lamps) ahead of baked map lights so player lights are never evicted when walking around.
 	/// </summary>
 	public static int CollectAndSuppressDynamicLights( Scene scene, Vector3 cameraPos, List<Vector4> packed, int maxLights = 128 ) =>
-		CollectAndSuppressDynamicLights( scene, cameraPos, packed, maxLights, out _, out _, out _ );
+		CollectAndSuppressDynamicLights( scene, cameraPos, packed, maxLights, out _, out _, out _, out _, out _, out _ );
 
-	public static int CollectAndSuppressDynamicLights( Scene scene, Vector3 cameraPos, List<Vector4> packed, int maxLights, out int totalCandidates, out int nonBakedCount, out int droppedCount )
+	public static int CollectAndSuppressDynamicLights( Scene scene, Vector3 cameraPos, List<Vector4> packed, int maxLights, out int totalCandidates, out int nonBakedCount, out int droppedCount ) =>
+		CollectAndSuppressDynamicLights( scene, cameraPos, packed, maxLights, out totalCandidates, out nonBakedCount, out droppedCount, out _, out _, out _ );
+
+	public static int CollectAndSuppressDynamicLights( Scene scene, Vector3 cameraPos, List<Vector4> packed, int maxLights, out int totalCandidates, out int nonBakedCount, out int droppedCount, out Texture lightCookie, out Vector3 cookieLeft, out Vector3 cookieUp )
 	{
 		packed.Clear();
 		totalCandidates = 0;
 		nonBakedCount = 0;
 		droppedCount = 0;
+		lightCookie = null;
+		cookieLeft = Vector3.Left;
+		cookieUp = Vector3.Up;
 		if ( scene?.SceneWorld is null || maxLights <= 0 ) return 0;
 
-		var candidates = new List<(bool IsBaked, float Score, SceneLight Light)>();
+		var candidates = _lightCandidates;
+		candidates.Clear();
 		lock ( scene.SceneWorld.InternalSceneLights )
 		{
 			// Prune deleted lights from our suppression set.
@@ -110,6 +132,18 @@ public sealed class SoftRTBvh : IDisposable
 			foreach ( var light in scene.SceneWorld.InternalSceneLights )
 			{
 				if ( !light.IsValid() ) continue;
+
+				// Keep the directional sun alive so Borealis builds live cascades for TranslucentLayer (water/ocean/foam);
+				// ViewEnvironment masks DirectionalLightCB off during opaque & viewmodel layers.
+				if ( light is SceneDirectionalLight && Borealis.ViewEnvironment.SuppressSunInOpaque )
+				{
+					if ( !light.RenderingEnabled && SuppressedLights.Contains( light ) )
+					{
+						light.RenderingEnabled = true;
+						SuppressedLights.Remove( light );
+					}
+					continue;
+				}
 
 				// Hide from raster pass without touching gameplay component state.
 				if ( light.RenderingEnabled )
@@ -154,18 +188,34 @@ public sealed class SoftRTBvh : IDisposable
 		}
 
 		totalCandidates = candidates.Count;
-		// Always keep non-baked player/weapon/dynamic lights ahead of baked map lights!
-		if ( candidates.Count > maxLights )
+		// Always sort non-baked player/weapon/dynamic lights ahead of baked map lights (even when
+		// count <= maxLights!) so the shader's shadow budget always prioritizes the flashlight and
+		// nearest high-score lights instead of letting far/baked lamps steal shadow slots.
+		candidates.Sort( ( a, b ) =>
 		{
-			candidates.Sort( ( a, b ) =>
-			{
-				int tier = a.IsBaked.CompareTo( b.IsBaked );
-				return tier != 0 ? tier : b.Score.CompareTo( a.Score );
-			} );
-		}
+			int tier = a.IsBaked.CompareTo( b.IsBaked );
+			return tier != 0 ? tier : b.Score.CompareTo( a.Score );
+		} );
 
 		int count = Math.Min( candidates.Count, maxLights );
 		droppedCount = Math.Max( 0, candidates.Count - count );
+
+		// Pick the closest non-baked spotlight cookie (e.g. player flashlight) to bind in SoftRT's trace shader.
+		float bestCookieDist = float.MaxValue;
+		for ( int i = 0; i < count; i++ )
+		{
+			if ( candidates[i].IsBaked || candidates[i].Light is not SceneSpotLight sp || sp.LightCookie is not { } ck || !ck.IsValid() || ck.IsError )
+				continue;
+			float d = sp.Position.Distance( cameraPos );
+			if ( d < bestCookieDist )
+			{
+				bestCookieDist = d;
+				lightCookie = ck;
+				cookieLeft = sp.Rotation.Left.Normal;
+				cookieUp = sp.Rotation.Up.Normal;
+			}
+		}
+
 		for ( int i = 0; i < count; i++ )
 		{
 			var light = candidates[i].Light;
@@ -186,9 +236,10 @@ public sealed class SoftRTBvh : IDisposable
 				float cosInner = d.ThetaDot > d.PhiDot ? d.ThetaDot : MathF.Cos( Math.Clamp( spot.ConeInner, 0.5f, 89f ) * (MathF.PI / 180f) );
 				float cosOuter = d.ThetaDot > d.PhiDot ? d.PhiDot : MathF.Cos( Math.Clamp( spot.ConeOuter, 1.0f, 89.5f ) * (MathF.PI / 180f) );
 				if ( cosInner < cosOuter + 0.001f ) cosInner = cosOuter + 0.001f;
+				int cookieFlag = (lightCookie is not null && spot.LightCookie == lightCookie) ? 4 : 0;
 
 				packed.Add( new Vector4( pos.x, pos.y, pos.z, radius ) );
-				packed.Add( new Vector4( col.x, col.y, col.z, 1 + castShadowsFlag ) );
+				packed.Add( new Vector4( col.x, col.y, col.z, 1 + castShadowsFlag + cookieFlag ) );
 				packed.Add( new Vector4( dir.x, dir.y, dir.z, trunc ) );
 				packed.Add( new Vector4( cosInner, cosOuter, atten1, atten2 ) );
 			}
@@ -236,6 +287,13 @@ public sealed class SoftRTBvh : IDisposable
 	Texture _normalAtlasTex;
 	List<(int MatIndex, Texture SrcTex)> _pendingAtlasBlits;
 	List<PbrBlitJob> _pendingPbrBlits;
+	List<PbrBlitJob> _nativeJobs;
+	GpuBuffer<uint> _nativeTexBuffer;
+	int _nativeSlotCount;
+	bool _nativeTexBuilt;
+	bool _nativeTexLogged;
+	int _nativeRefreshTries;
+	int _nativeBindTick;
 	int _atlasBlitCursor;
 	int _pbrBlitCursor;
 	bool _loggedNormalAtlasBind;
@@ -277,6 +335,8 @@ public sealed class SoftRTBvh : IDisposable
 		_atlasTileSize = atlasTileSize;
 		_pendingAtlasBlits = pendingBlits;
 		_pendingPbrBlits = pendingPbrBlits;
+		_nativeJobs = pendingPbrBlits is not null ? new List<PbrBlitJob>( pendingPbrBlits ) : null;
+		_nativeSlotCount = layerParamData?.Length ?? 0;
 		MapName = mapName;
 	}
 
@@ -346,19 +406,47 @@ public sealed class SoftRTBvh : IDisposable
 	}
 
 	/// <summary>
-	/// Packs active scene <see cref="WaterBody"/> planes first (highest priority), then static map water slabs (up to 16 total).
+	/// Packs the closest active water planes (up to 16): scene <see cref="WaterBody"/> planes first (deduplicated
+	/// against their backing <see cref="SceneObject"/>s), then custom shader ocean/river objects, then static map slabs.
+	/// Flat planes (<c>meta.z == 0</c>) use exact ray-plane intersection so dry decks flush with water never bleed.
 	/// </summary>
 	public int CollectWaterPlanes( Scene scene, Vector3 cameraPos, List<Vector4> packed, out int waterBodyCount )
 	{
 		packed.Clear();
 		waterBodyCount = 0;
 
+		var candidates = _waterCandidates;
+		candidates.Clear();
+
+		float DistSqToBox( float minX, float minY, float maxX, float maxY, float z )
+		{
+			float cx = Math.Clamp( cameraPos.x, minX, maxX );
+			float cy = Math.Clamp( cameraPos.y, minY, maxY );
+			float dx = cameraPos.x - cx;
+			float dy = cameraPos.y - cy;
+			float dz = cameraPos.z - z;
+			return dx * dx + dy * dy + dz * dz;
+		}
+
+		bool OverlapsExistingBody( float minX, float minY, float maxX, float maxY, float z )
+		{
+			for ( int i = 0; i < candidates.Count; i++ )
+			{
+				if ( !candidates[i].IsBody ) continue;
+				var b = candidates[i].Bounds;
+				var m = candidates[i].Meta;
+				if ( MathF.Abs( m.x - z ) > 2.5f ) continue;
+				if ( minX <= b.z + 32f && maxX >= b.x - 32f && minY <= b.w + 32f && maxY >= b.y - 32f )
+					return true;
+			}
+			return false;
+		}
+
 		if ( scene is not null )
 		{
 			foreach ( var wb in scene.GetAllComponents<WaterBody>() )
 			{
 				if ( !wb.IsValid() || !wb.Active ) continue;
-				if ( packed.Count / 2 >= 16 ) break;
 
 				var origin = wb.SurfaceOrigin;
 				float minX, minY, maxX, maxY;
@@ -382,24 +470,83 @@ public sealed class SoftRTBvh : IDisposable
 					minY = origin.y - ey;
 					maxY = origin.y + ey;
 				}
-				float wavePad = MathF.Max( wb.CaptureDisplacement, 6.0f ) + 6.0f;
-				packed.Add( new Vector4( minX, minY, maxX, maxY ) );
-				packed.Add( new Vector4( origin.z, 1.0f, wavePad, 0.0f ) );
-				waterBodyCount++;
+				// Flat WaterBody slabs (CaptureDisplacement == 0) still write depth at Z = wz ± quantization noise;
+				// a tight 2u envelope catches exact depth hits via PointInWaterWaveBand while the BVH-miss test
+				// (!hasBvhHit || pHit.Distance > camDist + 1.5) strictly protects every dry deck/curb/step!
+				float wavePad = wb.CaptureDisplacement > 0.5f ? ( wb.CaptureDisplacement + 4.0f ) : 2.0f;
+				candidates.Add( (DistSqToBox( minX, minY, maxX, maxY, origin.z ), true, new Vector4( minX, minY, maxX, maxY ), new Vector4( origin.z, 1.0f, wavePad, 0.0f )) );
+			}
+		}
+
+		if ( scene is not null && scene.SceneWorld is not null )
+		{
+			// Custom/workshop water & ocean SceneObjects (e.g. GrandLagon / ocean_sot.shader, rivers, lakes, lagoons):
+			// pack custom wave-shader oceans with meta.w = 1.0 so SoftRT preserves their own waves, foam, and refraction;
+			// standard flat shaders/water.shader slabs get meta.w = 0.0, wavePad = 0.0 and deduplicate against WaterBody.
+			lock ( scene.SceneWorld.InternalSceneObjects )
+			{
+				foreach ( var so in scene.SceneWorld.InternalSceneObjects )
+				{
+					if ( so is null || !so.IsValid() || !so.RenderingEnabled ) continue;
+					if ( so.GetType() != typeof( SceneObject ) && so is not SceneModel ) continue;
+					if ( so.Flags.HasFlag( NonWorldSceneFlags ) ) continue;
+					var m = so.Model;
+					if ( m is null || m.IsError ) continue;
+					bool isWater = false;
+					bool isStandardFlatWater = false;
+					var mats = m.Materials;
+					for ( int mi = 0; mi < mats.Length && mi < 4; mi++ )
+					{
+						var mat = mats[mi];
+						if ( mat is not null && IsWaterMaterialOrShader( mat.Name, mat.ShaderName ) )
+						{
+							isWater = true;
+							var sh = (mat.ShaderName ?? "").Replace( '\\', '/' ).ToLowerInvariant();
+							if ( sh == "shaders/water.shader" || sh.EndsWith( "/water.shader" ) )
+								isStandardFlatWater = true;
+							break;
+						}
+					}
+					if ( !isWater ) continue;
+
+					var b = so.Bounds;
+					bool infinite = b.Size.x > 100_000f || b.Size.y > 100_000f;
+					float minX = infinite ? cameraPos.x - 65536f : b.Mins.x;
+					float maxX = infinite ? cameraPos.x + 65536f : b.Maxs.x;
+					float minY = infinite ? cameraPos.y - 65536f : b.Mins.y;
+					float maxY = infinite ? cameraPos.y + 65536f : b.Maxs.y;
+					float wz = infinite ? so.Position.z : ( isStandardFlatWater ? ( b.Mins.z + b.Maxs.z ) * 0.5f : b.Maxs.z );
+					if ( OverlapsExistingBody( minX, minY, maxX, maxY, wz ) ) continue;
+
+					float wavePad = isStandardFlatWater ? 2.0f : ( infinite ? 128.0f : 24.0f );
+					float preserveCustom = isStandardFlatWater ? 0.0f : 1.0f;
+					candidates.Add( (DistSqToBox( minX, minY, maxX, maxY, wz ), true, new Vector4( minX, minY, maxX, maxY ), new Vector4( wz, 1.0f, wavePad, preserveCustom )) );
+				}
 			}
 		}
 
 		if ( _waterData is not null )
 		{
-			for ( int i = 0; i + 1 < _waterData.Length && packed.Count / 2 < 16; i += 2 )
+			for ( int i = 0; i + 1 < _waterData.Length; i += 2 )
 			{
 				if ( _waterData[i + 1].y <= 0.5f ) continue;
-				packed.Add( _waterData[i] );
-				packed.Add( _waterData[i + 1] );
+				var b = _waterData[i];
+				var m = _waterData[i + 1];
+				if ( OverlapsExistingBody( b.x, b.y, b.z, b.w, m.x ) ) continue;
+				candidates.Add( (DistSqToBox( b.x, b.y, b.z, b.w, m.x ), false, b, m) );
 			}
 		}
 
-		return packed.Count / 2;
+		candidates.Sort( static ( a, b ) => a.DistSq.CompareTo( b.DistSq ) );
+		int take = Math.Min( candidates.Count, 16 );
+		for ( int i = 0; i < take; i++ )
+		{
+			packed.Add( candidates[i].Bounds );
+			packed.Add( candidates[i].Meta );
+			if ( candidates[i].IsBody ) waterBodyCount++;
+		}
+
+		return take;
 	}
 
 	/// <summary>
@@ -510,7 +657,63 @@ public sealed class SoftRTBvh : IDisposable
 				{
 					Log.Info( $"[SoftRTBvh] Finished GPU-packing {_pendingPbrBlits.Count} PBR material tiles into {_atlasWidth}x{_atlasHeight} atlas" );
 					_pendingPbrBlits = null;
+					_nativeTexBuilt = false;
 				}
+			}
+
+			// Publish native full-res (up to 4K!) bindless texture descriptors for softrt_relief_cs.shader.
+			if ( _pendingPbrBlits is null && _nativeJobs is { Count: > 0 } && _nativeSlotCount > 0 && (!_nativeTexBuilt || _nativeRefreshTries < 2) )
+			{
+				if ( !_nativeTexBuilt || (++_nativeBindTick % 60) == 0 )
+				{
+					int totalUints = _nativeSlotCount * 4;
+					var data = new uint[totalUints];
+					int okNorm = 0, okAo = 0, okAux = 0, missingNorm = 0;
+					for ( int i = 0; i < _nativeJobs.Count; i++ )
+					{
+						var job = _nativeJobs[i];
+						if ( job.Slot < 0 || job.Slot >= _nativeSlotCount ) continue;
+						uint nIdx = 0u, aoIdx = 0u, auxIdx = 0u;
+						try { if ( job.SrcNormal is not null ) nIdx = (uint)Math.Max( 0, job.SrcNormal.Index ); } catch { }
+						try { if ( job.SrcAo is not null ) aoIdx = (uint)Math.Max( 0, job.SrcAo.Index ); } catch { }
+						var auxTex = ((job.ExtraFlags & 1) != 0) ? job.SrcRough : ((job.PackMode == 2 || job.PackMode == 3 || job.PackMode == 4) ? job.SrcRma : null);
+						try { if ( auxTex is not null ) auxIdx = (uint)Math.Max( 0, auxTex.Index ); } catch { }
+						uint hasBits = (nIdx > 0u ? 1u : 0u) | (aoIdx > 0u ? 2u : 0u) | (auxIdx > 0u ? 4u : 0u);
+						if ( job.SrcNormal is not null && nIdx == 0u ) missingNorm++;
+						if ( nIdx > 0u ) okNorm++;
+						if ( aoIdx > 0u ) okAo++;
+						if ( auxIdx > 0u ) okAux++;
+						uint rHalf = BitConverter.HalfToUInt16Bits( (Half)Math.Clamp( job.Scalars.z, 0.05f, 4.0f ) );
+						uint packed = ((uint)job.PackMode & 0xFu) | (((uint)job.ExtraFlags & 0xFFu) << 4) | (hasBits << 12) | (rHalf << 16);
+						int bi = job.Slot * 4;
+						data[bi + 0] = nIdx;
+						data[bi + 1] = aoIdx;
+						data[bi + 2] = packed;
+						data[bi + 3] = auxIdx;
+					}
+					_nativeTexBuffer ??= new GpuBuffer<uint>( totalUints, debugName: "BvhNativeTex" );
+					_nativeTexBuffer.SetData( data.AsSpan() );
+					_nativeTexBuilt = true;
+					if ( missingNorm > 0 ) _nativeRefreshTries++;
+					else _nativeRefreshTries = 99;
+					if ( !_nativeTexLogged )
+					{
+						_nativeTexLogged = true;
+						Log.Info( $"[SoftRTBvh] Native bindless relief bound: {okNorm}/{_nativeJobs.Count} normals, {okAo} AO, {okAux} aux (missing={missingNorm})" );
+					}
+				}
+			}
+
+			if ( _nativeTexBuffer is not null && _nativeTexBuilt )
+			{
+				commandList.Attributes.Set( "BvhNativeTex", _nativeTexBuffer );
+				commandList.Attributes.Set( "HasBvhNativeTex", 1 );
+				commandList.Attributes.Set( "BvhNativeSlotCount", _nativeSlotCount );
+			}
+			else
+			{
+				commandList.Attributes.Set( "HasBvhNativeTex", 0 );
+				commandList.Attributes.Set( "BvhNativeSlotCount", 0 );
 			}
 
 			commandList.ResourceBarrierTransition( _pbrAtlasTex, ResourceState.NonPixelShaderResource );
@@ -573,6 +776,10 @@ public sealed class SoftRTBvh : IDisposable
 		_normalAtlasBytes = null;
 		_pendingAtlasBlits = null;
 		_pendingPbrBlits = null;
+		_nativeJobs = null;
+		_nativeTexBuffer?.Dispose();
+		_nativeTexBuffer = null;
+		_nativeTexBuilt = false;
 	}
 
 	/// <summary>
@@ -587,20 +794,18 @@ public sealed class SoftRTBvh : IDisposable
 		lock ( scene.SceneWorld.InternalSceneMaps )
 			maps = scene.SceneWorld.InternalSceneMaps.Where( x => x is { IsValid: true } ).ToArray();
 
-		// Scene-only maps (flatgrass, sandbox scenes, hammer-less builds): no compiled world, so gather the scene's own static
-		// ModelRenderers / MeshComponents on the main thread (ModelFile reads must start here), then build from those.
-		List<SceneItem> sceneItems = null;
-		ulong sceneHash = 0;
-		if ( maps.Length == 0 )
-		{
-			sceneItems = CollectSceneStatics( scene, out sceneHash );
-			if ( sceneItems.Count == 0 ) return null;
-		}
+		// Scene-universal collection: gather all non-.vmap rendered world geometry from SceneWorld.InternalSceneObjects
+		// (SceneAggregateObject, SceneModelInstances, static SceneModel/SceneObject incl. procedural meshes) plus Terrain heightfields.
+		// Runs for BOTH scene-only maps (Clue, Swell, flatgrass, etc.) AND hybrid .vmap + .scene maps!
+		Dictionary<string, TerrainMatInfo> terrainMats = null;
+		List<SceneItem> extraItems = CollectSceneWorld( scene, out terrainMats, out ulong sceneHash, out var extraStats );
+		bool isSceneOnly = maps.Length == 0;
+		if ( isSceneOnly && extraItems.Count == 0 ) return null;
 
 		var sw = System.Diagnostics.Stopwatch.StartNew();
-		var primaryName = sceneItems is not null ? (scene.Name ?? "scene") : (maps[0].MapName ?? maps[0].MapFolder ?? "map");
+		var primaryName = isSceneOnly ? (scene.Name ?? "scene") : (maps[0].MapName ?? maps[0].MapFolder ?? "map");
 		var lodBias = Math.Clamp( PropLodBias, 0, 3 );
-		var cachePath = sceneItems is not null ? null : GetCachePath( maps, primaryName, lodBias );
+		var cachePath = (isSceneOnly || extraItems.Count > 0) ? null : GetCachePath( maps, primaryName, lodBias );
 
 		// Try instant binary BVH disk cache first (skips 10-12s map extraction + SAH build!).
 		Bvh bvh = null;
@@ -630,7 +835,15 @@ public sealed class SoftRTBvh : IDisposable
 
 		if ( !cacheHit )
 		{
-			var extracted = await Task.Run( () => sceneItems is not null ? ExtractSceneItems( sceneItems, lodBias, ct ) : ExtractMaps( maps, lodBias, ct ), ct );
+			var extracted = await Task.Run( () =>
+			{
+				if ( isSceneOnly )
+					return ExtractSceneItems( extraItems, lodBias, ct );
+				var mapExt = ExtractMaps( maps, lodBias, ct );
+				if ( extraItems.Count > 0 )
+					ExtractSceneItems( extraItems, lodBias, ct, mapExt );
+				return mapExt;
+			}, ct );
 			ct.ThrowIfCancellationRequested();
 
 			if ( extracted.Vertices.Count == 0 )
@@ -654,13 +867,19 @@ public sealed class SoftRTBvh : IDisposable
 				var saveWater = waterBounds;
 				var saveGlass = glassTris;
 				int sTri = triCount, sBl = blendTris, sSk = skippedHelperTris, sMi = microCulledTris;
-				_ = Task.Run( () => SaveBvhCache( cachePath, saveBvh, sTri, sBl, sSk, sMi, saveMats, saveWater, saveGlass ) );
+				saveBvh.BeginSave();
+				_ = Task.Run( () =>
+				{
+					try { SaveBvhCache( cachePath, saveBvh, sTri, sBl, sSk, sMi, saveMats, saveWater, saveGlass ); }
+					finally { saveBvh.EndSave(); }
+				} );
 			}
 		}
 
 		// Build dynamic GPU atlas layout covering Layer A (0..matCount-1) PLUS extra blend layers B/C/D!
 		int matCount = materials.Count;
 		var matTable = new Vector4[matCount * 2];
+		var matTwoSided = new bool[matCount];
 		var blendLayers = new Vector4[matCount];
 		var fallbackColors = new List<Vector3>( matCount + 64 );
 		var fallbackPbr = new List<Vector4>( matCount + 64 );
@@ -676,9 +895,10 @@ public sealed class SoftRTBvh : IDisposable
 		for ( int i = 0; i < matCount; i++ )
 		{
 			var path = materials[i];
-			var (albedoRough, metalEmissive, srcTex, pbrJob, layerParam, stats) = ResolveMaterialFast( path, i, backend );
+			var (albedoRough, metalEmissive, srcTex, pbrJob, layerParam, stats) = ResolveMaterialFast( path, i, backend, terrainMats );
 			matTable[i * 2 + 0] = albedoRough;
 			matTable[i * 2 + 1] = metalEmissive;
+			matTwoSided[i] = stats.TwoSided;
 			if ( metalEmissive.x >= 0.4f ) metallicCount++;
 			if ( metalEmissive.y > 0.05f ) emissiveCount++;
 			if ( metalEmissive.w > 0.01f ) alphaTestCount++;
@@ -784,7 +1004,8 @@ public sealed class SoftRTBvh : IDisposable
 
 		int totalSlots = Math.Max( 1, fallbackColors.Count );
 		int atlasGrid = Math.Max( 1, (int)Math.Ceiling( Math.Sqrt( totalSlots ) ) );
-		int tileSize = atlasGrid <= 24 ? 128 : (atlasGrid <= 32 ? 96 : 64);
+		// Secondary GI/reflection atlases only need 64-96px tiles (4K native bindless textures drive primary relief).
+		int tileSize = atlasGrid <= 16 ? 96 : 64;
 		int atlasRows = Math.Max( 1, (totalSlots + atlasGrid - 1) / atlasGrid );
 		int atlasW = atlasGrid * tileSize;
 		int atlasH = atlasRows * tileSize;
@@ -807,15 +1028,16 @@ public sealed class SoftRTBvh : IDisposable
 		{
 			var wb = waterBounds[i];
 			waterTable[i * 2 + 0] = new Vector4( wb.MinX, wb.MinY, wb.MaxX, wb.MaxY );
-			waterTable[i * 2 + 1] = new Vector4( wb.MaxZ, 1.0f, 8.0f, 0.0f );
+			waterTable[i * 2 + 1] = new Vector4( wb.MaxZ, 1.0f, 2.0f, 0.0f );
 		}
 
-		// Pack alpha/skip traversal flags into tri.Id bits 30..31 so opaque hits skip g_BvhMaterials completely!
+		// Pack alpha/skip traversal flags into tri.Id bits 30..31 so opaque hits skip g_BvhMaterials completely:
+		// 0 = opaque, 1 = alpha-tested single-sided (cull backfaces to match raster), 2 = skip, 3 = alpha-tested two-sided.
 		var matFlags = new uint[matCount];
 		for ( int i = 0; i < matCount; i++ )
 		{
 			float ac = matTable[i * 2 + 1].w;
-			matFlags[i] = ac < -0.5f ? 2u : (ac > 0.01f ? 1u : 0u);
+			matFlags[i] = ac < -0.5f ? 2u : (ac > 0.01f ? (matTwoSided[i] ? 3u : 1u) : 0u);
 		}
 		bvh.PatchMaterialFlags( matFlags );
 
@@ -845,50 +1067,173 @@ public sealed class SoftRTBvh : IDisposable
 		Vector4 glassBoundsMin = glassTriCount > 0 ? new Vector4( gMin.x - 2f, gMin.y - 2f, gMin.z - 2f, 0f ) : default;
 		Vector4 glassBoundsMax = glassTriCount > 0 ? new Vector4( gMax.x + 2f, gMax.y + 2f, gMax.z + 2f, 0f ) : default;
 
-		Log.Info( $"[SoftRTBvh] {(cacheHit ? "Loaded cached" : "Built")} BVH for {primaryName}: {triCount:N0} tris ({blendTris:N0} blended, {skippedHelperTris:N0} helper skipped, {microCulledTris:N0} micro-culled, lodBias={lodBias}), {matCount} materials + {extraLayerCount} blend layers ({pendingBlits.Count} albedo + {pendingPbrBlits.Count} PBR tiles queued, {atlasW}x{atlasH} [{(atlasBytes.Length * 2) / (1024.0 * 1024.0):F1} MB], MaterialFile={mfCount}/{matCount} [complex={modeComplex} generic={modeGeneric} blend={modeBlend} foliage={modeFoliage}], alphaTest={alphaTestCount}, skipNonSolid={skipNonSolidCount}, maps: N={pbrNormalCount} RMA={pbrRmaCount} M={pbrMetalCount} R={pbrRoughCount} AO={pbrAoCount} E={pbrEmissiveCount}, {metallicCount} metallic, {emissiveCount} emissive, {waterCount} water planes, {glassTriCount} glass tris [{(glassBvh?.NodeCount ?? 0)} nodes]) in {sw.Elapsed.TotalMilliseconds:F0} ms" );
+		Log.Info( $"[SoftRTBvh] {(cacheHit ? "Loaded cached" : "Built")} BVH for {primaryName}: {triCount:N0} tris ({blendTris:N0} blended, {skippedHelperTris:N0} helper skipped, {microCulledTris:N0} micro-culled, lodBias={lodBias}), src=[maps={maps.Length} agg={extraStats.Aggregates} inst={extraStats.InstBatches} obj={extraStats.Objects} proc={extraStats.Procedural} terrain={extraStats.Terrains}], {matCount} materials + {extraLayerCount} blend layers ({pendingBlits.Count} albedo + {pendingPbrBlits.Count} PBR tiles queued, {atlasW}x{atlasH} [{(atlasBytes.Length * 2) / (1024.0 * 1024.0):F1} MB], MaterialFile={mfCount}/{matCount} [complex={modeComplex} generic={modeGeneric} blend={modeBlend} foliage={modeFoliage}], alphaTest={alphaTestCount}, skipNonSolid={skipNonSolidCount}, maps: N={pbrNormalCount} RMA={pbrRmaCount} M={pbrMetalCount} R={pbrRoughCount} AO={pbrAoCount} E={pbrEmissiveCount}, {metallicCount} metallic, {emissiveCount} emissive, {waterCount} water planes, {glassTriCount} glass tris [{(glassBvh?.NodeCount ?? 0)} nodes]) in {sw.Elapsed.TotalMilliseconds:F0} ms" );
 		for ( int i = 0; i < Math.Min( waterCount, 4 ); i++ )
 		{
 			var wb = waterBounds[i];
 			Log.Info( $"[SoftRTBvh]   water[{i}]: XY=[{wb.MinX:F0}..{wb.MaxX:F0}, {wb.MinY:F0}..{wb.MaxY:F0}] Z={wb.MaxZ:F1}" );
 		}
 		var built = new SoftRTBvh( bvh, triCount, matTable, blendLayers, layerParams.ToArray(), matCount, waterTable, waterCount, glassBvh, glassTriCount, glassBoundsMin, glassBoundsMax, atlasBytes, pbrAtlasBytes, normalAtlasBytes, atlasW, atlasH, atlasGrid, tileSize, pendingBlits, pendingPbrBlits, primaryName );
-		built.IsSceneBuilt = sceneItems is not null;
+		built.IsSceneBuilt = isSceneOnly;
 		built.SceneHash = sceneHash;
 		return built;
 	}
 
-	// ---- Scene-only map support (no compiled world): static ModelRenderers / MeshComponents become the BVH ----
+	// ---- Universal SceneWorld collector (compiled maps, Scene Editor aggregates, instanced clutter, procedural meshes, Terrain) ----
 
-	/// <summary>True when this BVH was built from scene components instead of a compiled map world.</summary>
+	/// <summary>True when this BVH was built purely from scene objects (no compiled world map).</summary>
 	public bool IsSceneBuilt { get; private set; }
 
-	/// <summary>Hash of the static scene geometry this BVH was built from (scene-built BVHs rebuild when it changes).</summary>
+	/// <summary>Hash of the static scene geometry this BVH was built from (triggers debounced rebuild when it changes).</summary>
 	public ulong SceneHash { get; private set; }
 
 	static readonly HashSet<Component> SceneStaticRenderers = new();
+	static readonly HashSet<SceneObject> SceneStaticObjects = new();
 
-	/// <summary>True for renderers already baked into a scene-built BVH, so the dynamic TLAS skips them.</summary>
+	/// <summary>True for renderers already baked into the static BVH, so the dynamic TLAS skips them.</summary>
 	public static bool IsInSceneBvh( Component c ) => SceneStaticRenderers.Contains( c );
+
+	/// <summary>True for scene objects already baked into the static BVH, so the dynamic TLAS skips them.</summary>
+	public static bool IsSceneObjectInBvh( SceneObject so ) => so is not null && SceneStaticObjects.Contains( so );
+
+	const SceneObjectFlags NonWorldSceneFlags =
+		SceneObjectFlags.ViewModelLayer
+		| SceneObjectFlags.Skybox3DLayer
+		| SceneObjectFlags.ExcludeGameLayer
+		| SceneObjectFlags.GameOverlayLayer
+		| SceneObjectFlags.UIOverlayLayer
+		| SceneObjectFlags.ToolSceneOverlayLayer
+		| SceneObjectFlags.EffectsBloomLayer
+		| SceneObjectFlags.ToolsUnlitLayer
+		| SceneObjectFlags.IsDecal
+		| SceneObjectFlags.IsLight
+		| SceneObjectFlags.IsEnvMap
+		| SceneObjectFlags.IsLightVolume;
+
+	struct SceneCollectStats
+	{
+		public int Aggregates, InstBatches, Objects, Procedural, Terrains;
+	}
+
+	sealed class TerrainMatInfo
+	{
+		public string ResourcePath;
+		public Texture BcrTexture;
+		public float UvScale;
+		public float Metalness;
+	}
+
+	sealed class TerrainSnapshot
+	{
+		public NMatrix World;
+		public int Resolution;
+		public float TerrainSize;
+		public float TerrainHeight;
+		public ushort[] HeightMap;
+		public uint[] ControlMap;
+		public string[] MatKeys;
+	}
+
+	readonly struct ProceduralDraw
+	{
+		public readonly Vertex[] Vertices;
+		public readonly uint[] Indices;
+		public readonly string Material;
+		public ProceduralDraw( Vertex[] vertices, uint[] indices, string material )
+		{
+			Vertices = vertices;
+			Indices = indices;
+			Material = material;
+		}
+	}
 
 	sealed class SceneItem
 	{
 		public NMatrix World;
+		public NMatrix[] FragmentWorlds;
+		public NMatrix[] InstanceWorlds;
+		public bool IsAggregate;
+		public bool CheckMapDedup;
 		public string ModelPath;
+		public string OverrideMaterial;
 		public Task<ModelFile> File;
 		public Vertex[] Vertices;
 		public uint[] Indices;
 		public string Material;
+		public List<ProceduralDraw> Draws;
+		public TerrainSnapshot Terrain;
 	}
 
-	static bool IsFileModel( Model m ) => !string.IsNullOrEmpty( m?.Name ) && m.Name.EndsWith( ".vmdl", StringComparison.OrdinalIgnoreCase );
+	static string GetModelFilePath( Model m )
+	{
+		if ( m is null || m.BuilderMeshes is not null ) return null;
+		static bool IsRealVmdl( string p ) =>
+			!string.IsNullOrEmpty( p )
+			&& p.EndsWith( ".vmdl", StringComparison.OrdinalIgnoreCase )
+			&& !string.Equals( p, "sbox_procedural_model.vmdl", StringComparison.OrdinalIgnoreCase );
+		if ( IsRealVmdl( m.Name ) ) return m.Name;
+		if ( IsRealVmdl( m.ResourcePath ) ) return m.ResourcePath;
+		return null;
+	}
 
-	static bool IsSceneStatic( GameObject go )
+	static bool IsSceneStaticGo( GameObject go )
 	{
 		if ( !go.IsValid() ) return false;
 		if ( go.Tags.Has( "viewmodel" ) || go.Tags.Has( "player" ) ) return false;
 		if ( go.GetComponentInParent<Rigidbody>( true ) is not null ) return false;
 		if ( go.Components.GetInAncestorsOrSelf<CameraComponent>() is not null ) return false;
+		if ( go.Components.GetInAncestorsOrSelf<PlayerController>() is not null ) return false;
+		if ( go.Components.GetInAncestorsOrSelf<ParticleEffect>() is not null ) return false;
 		return true;
+	}
+
+	static bool IsStaticSceneObjectCandidate( SceneObject so, HashSet<SceneObject> excluded )
+	{
+		if ( so is null || !so.IsValid() || !so.RenderingEnabled ) return false;
+		if ( excluded.Contains( so ) ) return false;
+		if ( so.Tags.Has( "viewmodel" ) || so.Tags.Has( "player" ) ) return false;
+		if ( so.Flags.HasFlag( NonWorldSceneFlags ) ) return false;
+		if ( so.Flags.HasFlag( SceneObjectFlags.IsTranslucent ) && !so.Flags.HasFlag( SceneObjectFlags.IsOpaque ) ) return false;
+		return true;
+	}
+
+	static HashSet<SceneObject> BuildExcludedSceneObjects( Scene scene, Dictionary<SceneObject, Component> soToComponent, Dictionary<SceneObject, string> soMaterialOverrides )
+	{
+		var excluded = new HashSet<SceneObject>();
+		if ( !scene.IsValid() ) return excluded;
+
+		foreach ( var r in scene.GetAllComponents<ModelRenderer>() )
+		{
+			if ( !r.IsValid() ) continue;
+			var so = r.SceneObject;
+			if ( so is null || !so.IsValid() ) continue;
+			if ( soToComponent is not null ) soToComponent[so] = r;
+			if ( soMaterialOverrides is not null && r.MaterialOverride is { Name: { Length: > 0 } moName } )
+				soMaterialOverrides[so] = moName;
+			if ( r is SkinnedModelRenderer || !r.Enabled || r.RenderType == ModelRenderer.ShadowRenderType.ShadowsOnly || !IsSceneStaticGo( r.GameObject ) )
+				excluded.Add( so );
+		}
+
+		foreach ( var m in scene.GetAllComponents<MeshComponent>() )
+		{
+			if ( !m.IsValid() ) continue;
+			var so = m.SceneObject;
+			if ( so is null || !so.IsValid() ) continue;
+			if ( soToComponent is not null ) soToComponent[so] = m;
+			if ( !m.Enabled || !IsSceneStaticGo( m.GameObject ) )
+				excluded.Add( so );
+		}
+
+		foreach ( var a in scene.GetAllComponents<AggregateRenderer>() )
+		{
+			if ( !a.IsValid() ) continue;
+			if ( a.AggregateObject is not { } so || !so.IsValid() ) continue;
+			if ( soToComponent is not null ) soToComponent[so] = a;
+			if ( !a.Enabled || a.RenderType == ModelRenderer.ShadowRenderType.ShadowsOnly || !IsSceneStaticGo( a.GameObject ) )
+				excluded.Add( so );
+		}
+
+		return excluded;
 	}
 
 	static NMatrix ToMatrix( Transform tx )
@@ -898,136 +1243,542 @@ public sealed class SoftRTBvh : IDisposable
 		return NMatrix.CreateScale( s ) * NMatrix.CreateFromQuaternion( q ) * NMatrix.CreateTranslation( tx.Position.x, tx.Position.y, tx.Position.z );
 	}
 
-	/// <summary>Cheap hash of the static scene geometry (renderer count + quantized transforms) for change detection.</summary>
+	/// <summary>Cheap hash of all static scene geometry (maps, terrains, aggregates, instanced clutter, static SceneObjects) for change detection.</summary>
 	public static ulong ComputeSceneStaticHash( Scene scene )
 	{
 		ulong h = 14695981039346656037ul;
-		if ( !scene.IsValid() ) return h;
-		foreach ( var r in scene.GetAllComponents<ModelRenderer>() )
+		if ( !scene.IsValid() || scene.SceneWorld is null ) return h;
+
+		lock ( scene.SceneWorld.InternalSceneMaps )
+			h = (h ^ (ulong)scene.SceneWorld.InternalSceneMaps.Count) * 1099511628211ul;
+
+		foreach ( var t in scene.GetAllComponents<Terrain>() )
 		{
-			if ( !r.IsValid() || !r.Enabled || r is SkinnedModelRenderer || r.Model is null || r.Model.IsError ) continue;
-			if ( !IsSceneStatic( r.GameObject ) ) continue;
-			var p = r.WorldPosition;
+			if ( !t.IsValid() || !t.Enabled || t.Storage is not { } st || st.Resolution <= 0 ) continue;
+			var p = t.WorldPosition;
 			h = (h ^ (ulong)(long)(p.x * 0.5f)) * 1099511628211ul;
 			h = (h ^ (ulong)(long)(p.y * 0.5f)) * 1099511628211ul;
 			h = (h ^ (ulong)(long)(p.z * 0.5f)) * 1099511628211ul;
-			h = (h ^ (ulong)(r.Model.Name?.GetHashCode() ?? 0)) * 1099511628211ul;
+			h = (h ^ (ulong)st.Resolution) * 1099511628211ul;
+			h = (h ^ (ulong)st.MapsRevision) * 1099511628211ul;
+			h = (h ^ (ulong)(long)st.TerrainSize) * 1099511628211ul;
 		}
-		foreach ( var m in scene.GetAllComponents<MeshComponent>() )
+
+		var excluded = BuildExcludedSceneObjects( scene, null, null );
+		SceneObject[] sceneObjects;
+		lock ( scene.SceneWorld.InternalSceneObjects )
+			sceneObjects = scene.SceneWorld.InternalSceneObjects.ToArray();
+
+		for ( int i = 0; i < sceneObjects.Length; i++ )
 		{
-			if ( !m.IsValid() || !m.Enabled || m.Model is null ) continue;
-			var p = m.WorldPosition;
-			h = (h ^ (ulong)(long)(p.x * 0.5f)) * 1099511628211ul;
-			h = (h ^ (ulong)(long)(p.y * 0.5f)) * 1099511628211ul;
-			h = (h ^ (ulong)(long)(p.z * 0.5f)) * 1099511628211ul;
+			var so = sceneObjects[i];
+			if ( !IsStaticSceneObjectCandidate( so, excluded ) ) continue;
+
+			if ( so is SceneAggregateObject agg )
+			{
+				h = (h ^ 0xA66E1ul) * 1099511628211ul;
+				h = (h ^ (ulong)(agg.Fragments?.Length ?? 0)) * 1099511628211ul;
+				h = (h ^ (ulong)(agg.AggregateModel?.Name?.GetHashCode() ?? 0)) * 1099511628211ul;
+			}
+			else if ( so is SceneModelInstances inst )
+			{
+				if ( inst.Model is null || inst.Model.IsError || inst.Count <= 0 ) continue;
+				h = (h ^ 0x1A571ul) * 1099511628211ul;
+				h = (h ^ (ulong)inst.Count) * 1099511628211ul;
+				h = (h ^ (ulong)(inst.Model.Name?.GetHashCode() ?? 0)) * 1099511628211ul;
+			}
+			else if ( so.GetType() == typeof( SceneObject ) || so is SceneModel )
+			{
+				var m = so.Model;
+				if ( m is null || m.IsError ) continue;
+				var p = so.Position;
+				h = (h ^ (ulong)(long)(p.x * 0.5f)) * 1099511628211ul;
+				h = (h ^ (ulong)(long)(p.y * 0.5f)) * 1099511628211ul;
+				h = (h ^ (ulong)(long)(p.z * 0.5f)) * 1099511628211ul;
+				h = (h ^ (ulong)(m.Name?.GetHashCode() ?? 0)) * 1099511628211ul;
+			}
 		}
+
 		return h;
 	}
 
-	static List<SceneItem> CollectSceneStatics( Scene scene, out ulong hash )
+	static List<SceneItem> CollectSceneWorld( Scene scene, out Dictionary<string, TerrainMatInfo> terrainMats, out ulong hash, out SceneCollectStats stats )
 	{
-		var items = new List<SceneItem>( 256 );
+		var items = new List<SceneItem>( 512 );
+		terrainMats = new Dictionary<string, TerrainMatInfo>( StringComparer.OrdinalIgnoreCase );
+		stats = default;
 		SceneStaticRenderers.Clear();
-		var backend = Graphics.EarlyDeviceIfReady;
-		const int MaxItems = 4096;
-		const int MaxProceduralTris = 400_000;
-		int proceduralTris = 0;
+		SceneStaticObjects.Clear();
 
-		foreach ( var r in scene.GetAllComponents<ModelRenderer>() )
+		var backend = Graphics.EarlyDeviceIfReady;
+		const int MaxItems = 16384;
+		const int MaxProceduralTris = 4_000_000;
+		const int MaxInstPerBatch = 2048;
+		const int MaxTotalClutterInst = 8192;
+		int proceduralTris = 0;
+		int totalClutterInst = 0;
+		bool hasMap = false;
+		lock ( scene.SceneWorld.InternalSceneMaps )
+			hasMap = scene.SceneWorld.InternalSceneMaps.Count > 0;
+
+		// 1. Heightfield Terrain components (outdoor/island/mountain maps: Swell, Vast Fork, Solmarea, etc.).
+		foreach ( var t in scene.GetAllComponents<Terrain>() )
 		{
 			if ( items.Count >= MaxItems ) break;
-			if ( !r.IsValid() || !r.Enabled || r is SkinnedModelRenderer || r.Model is null || r.Model.IsError ) continue;
-			if ( r.RenderType == ModelRenderer.ShadowRenderType.ShadowsOnly ) continue;
-			if ( !IsSceneStatic( r.GameObject ) ) continue;
-			if ( !IsFileModel( r.Model ) ) continue;
-			var task = backend?.ReadModelAsync( r.Model.Name );
-			if ( task is null ) continue;
-			items.Add( new SceneItem { World = ToMatrix( r.WorldTransform ), ModelPath = r.Model.Name, File = task } );
-			SceneStaticRenderers.Add( r );
+			if ( !t.IsValid() || !t.Enabled || t.Storage is not { } st ) continue;
+			var heights = st.HeightMap;
+			var control = st.ControlMap;
+			int res = st.Resolution;
+			if ( res < 2 || heights is null || heights.Length < res * res || st.TerrainSize <= 1f ) continue;
+
+			var matKeys = new string[Math.Max( 1, st.Materials?.Count ?? 0 )];
+			if ( st.Materials is { Count: > 0 } mats )
+			{
+				for ( int mi = 0; mi < mats.Count; mi++ )
+				{
+					var tm = mats[mi];
+					if ( tm is null ) continue;
+					var key = $"__terrain__{tm.ResourcePath ?? $"slot_{mi}"}";
+					matKeys[mi] = key;
+					if ( !terrainMats.ContainsKey( key ) )
+					{
+						terrainMats[key] = new TerrainMatInfo
+						{
+							ResourcePath = tm.ResourcePath ?? "",
+							BcrTexture = tm.BCRTexture,
+							UvScale = MathF.Max( tm.UVScale, 0.01f ),
+							Metalness = Math.Clamp( tm.Metalness, 0f, 1f )
+						};
+					}
+				}
+			}
+			else
+			{
+				matKeys[0] = "__terrain__default";
+				terrainMats.TryAdd( matKeys[0], new TerrainMatInfo { ResourcePath = "grass", UvScale = 1f } );
+			}
+
+			items.Add( new SceneItem
+			{
+				Terrain = new TerrainSnapshot
+				{
+					World = ToMatrix( t.WorldTransform ),
+					Resolution = res,
+					TerrainSize = st.TerrainSize,
+					TerrainHeight = st.TerrainHeight,
+					HeightMap = heights,
+					ControlMap = control,
+					MatKeys = matKeys
+				}
+			} );
+			stats.Terrains++;
 		}
 
-		foreach ( var m in scene.GetAllComponents<MeshComponent>() )
+		// 2. Walk SceneWorld.InternalSceneObjects directly so ANY component or engine/addon system is traced universally.
+		var soToComp = new Dictionary<SceneObject, Component>();
+		var soOverrides = new Dictionary<SceneObject, string>();
+		var excluded = BuildExcludedSceneObjects( scene, soToComp, soOverrides );
+
+		SceneObject[] sceneObjects;
+		lock ( scene.SceneWorld.InternalSceneObjects )
+			sceneObjects = scene.SceneWorld.InternalSceneObjects.ToArray();
+
+		var readCache = new Dictionary<string, Task<ModelFile>>( StringComparer.OrdinalIgnoreCase );
+		Task<ModelFile> ReadCachedTask( string path )
 		{
-			if ( items.Count >= MaxItems ) break;
-			if ( !m.IsValid() || !m.Enabled || m.Model is null || m.Model.IsError ) continue;
-			if ( !IsSceneStatic( m.GameObject ) ) continue;
-			try
+			if ( backend is null || string.IsNullOrEmpty( path ) ) return null;
+			if ( readCache.TryGetValue( path, out var t ) ) return t;
+			t = backend.ReadModelAsync( path );
+			readCache[path] = t;
+			return t;
+		}
+
+		void MarkBaked( SceneObject so )
+		{
+			SceneStaticObjects.Add( so );
+			if ( soToComp.TryGetValue( so, out var comp ) )
+				SceneStaticRenderers.Add( comp );
+		}
+
+		// Priority pass A: SceneAggregateObject (Scene Editor compiled walls/floors/ceilings like Clue).
+		for ( int i = 0; i < sceneObjects.Length && items.Count < MaxItems; i++ )
+		{
+			if ( sceneObjects[i] is not SceneAggregateObject agg ) continue;
+			if ( !IsStaticSceneObjectCandidate( agg, excluded ) ) continue;
+			var model = agg.AggregateModel;
+			var frags = agg.Fragments;
+			if ( model is null || model.IsError || frags is null || frags.Length == 0 ) continue;
+			var modelPath = GetModelFilePath( model );
+			if ( modelPath is null ) continue;
+			var task = ReadCachedTask( modelPath );
+			if ( task is null ) continue;
+
+			var fragWorlds = new NMatrix[frags.Length];
+			for ( int fi = 0; fi < frags.Length; fi++ )
+				fragWorlds[fi] = ToMatrix( frags[fi].Transform );
+
+			items.Add( new SceneItem { World = NMatrix.Identity, FragmentWorlds = fragWorlds, IsAggregate = true, ModelPath = modelPath, File = task } );
+			MarkBaked( agg );
+			stats.Aggregates++;
+		}
+
+		// Priority pass B: SceneModelInstances (TerrainScatterer / ClutterLayer trees, rocks, props, buildings).
+		for ( int i = 0; i < sceneObjects.Length && items.Count < MaxItems && totalClutterInst < MaxTotalClutterInst; i++ )
+		{
+			if ( sceneObjects[i] is not SceneModelInstances inst ) continue;
+			if ( !IsStaticSceneObjectCandidate( inst, excluded ) ) continue;
+			var model = inst.Model;
+			if ( model is null || model.IsError || inst.Count <= 0 ) continue;
+			// Skip huge fields of tiny grass blades so dense meadows don't stall BVH build while keeping trees/rocks/bushes/buildings.
+			if ( model.Bounds.Size.z < 12f && inst.Count > 256 ) continue;
+			var modelPath = GetModelFilePath( model );
+			if ( modelPath is null ) continue;
+			var task = ReadCachedTask( modelPath );
+			if ( task is null ) continue;
+
+			var span = inst.Instances;
+			int take = Math.Min( span.Length, Math.Min( MaxInstPerBatch, MaxTotalClutterInst - totalClutterInst ) );
+			if ( take <= 0 ) continue;
+			var rootTx = inst.Transform;
+			var instWorlds = new NMatrix[take];
+			for ( int ii = 0; ii < take; ii++ )
+				instWorlds[ii] = ToMatrix( rootTx.ToWorld( span[ii] ) );
+
+			totalClutterInst += take;
+			items.Add( new SceneItem { World = NMatrix.Identity, InstanceWorlds = instWorlds, ModelPath = modelPath, File = task } );
+			MarkBaked( inst );
+			stats.InstBatches++;
+		}
+
+		// Priority pass C: static SceneObject / SceneModel (ModelRenderer, MeshComponent, CableComponent, HammerMesh, custom scripts, procedural models).
+		for ( int i = 0; i < sceneObjects.Length && items.Count < MaxItems; i++ )
+		{
+			var so = sceneObjects[i];
+			if ( so.GetType() != typeof( SceneObject ) && so is not SceneModel ) continue;
+			if ( !IsStaticSceneObjectCandidate( so, excluded ) ) continue;
+			var model = so.Model;
+			if ( model is null || model.IsError ) continue;
+			soOverrides.TryGetValue( so, out var overrideMat );
+
+			var modelPath = GetModelFilePath( model );
+			var task = modelPath is not null ? ReadCachedTask( modelPath ) : null;
+			if ( task is not null )
 			{
-				var verts = m.Model.GetVertices();
-				var idx = m.Model.GetIndices();
-				if ( verts is null || idx is null || idx.Length < 3 ) continue;
-				if ( proceduralTris + idx.Length / 3 > MaxProceduralTris ) continue;
-				proceduralTris += idx.Length / 3;
-				var mats = m.Model.Materials;
-				items.Add( new SceneItem { World = ToMatrix( m.WorldTransform ), Vertices = verts, Indices = idx, Material = mats.Length > 0 ? mats[0]?.Name : null } );
-				SceneStaticRenderers.Add( m );
+				items.Add( new SceneItem
+				{
+					World = ToMatrix( so.Transform ),
+					ModelPath = modelPath,
+					OverrideMaterial = overrideMat,
+					CheckMapDedup = hasMap,
+					File = task
+				} );
+				MarkBaked( so );
+				stats.Objects++;
 			}
-			catch { /* model not readable yet */ }
+			else
+			{
+				// Procedural / in-memory models (MeshComponent, CableComponent, Model.Builder, or runtime addon meshes).
+				// Read per-draw-call geometry + authored materials via TryReadDrawCall so multi-material meshes keep every material,
+				// water/glass/toolsinvisible submeshes classify accurately, and BuilderMeshes never collapse to mats[0].
+				try
+				{
+					List<ProceduralDraw> draws = null;
+					var meshInfo = model.MeshInfo?.Meshes;
+					if ( meshInfo is { Length: > 0 } )
+					{
+						var mats = model.Materials;
+						for ( int mi = 0; mi < meshInfo.Length; mi++ )
+						{
+							if ( (meshInfo[mi].LodMask & 1) == 0 ) continue;
+							var dcs = meshInfo[mi].DrawCalls;
+							if ( dcs is null || dcs.Length == 0 ) continue;
+							for ( int di = 0; di < dcs.Length; di++ )
+							{
+								if ( !model.TryReadDrawCall( mi, di, out var dVerts, out var dIdx, out _, asDrawn: true ) ) continue;
+								if ( dVerts is null || dIdx is null || dIdx.Length < 3 ) continue;
+								int triInc = dIdx.Length / 3;
+								var dcMat = !string.IsNullOrEmpty( overrideMat )
+									? overrideMat
+									: (dcs[di].Material?.Name ?? (mi < mats.Length ? mats[mi]?.Name : null));
+								if ( !ShouldSkipMaterial( dcMat ) )
+								{
+									if ( proceduralTris + triInc > MaxProceduralTris ) continue;
+									proceduralTris += triInc;
+								}
+								draws ??= new List<ProceduralDraw>( Math.Max( 1, meshInfo.Length ) );
+								draws.Add( new ProceduralDraw( dVerts, dIdx, dcMat ) );
+							}
+						}
+					}
+
+					if ( draws is { Count: > 0 } )
+					{
+						items.Add( new SceneItem { World = ToMatrix( so.Transform ), Draws = draws } );
+						MarkBaked( so );
+						stats.Procedural++;
+					}
+					else
+					{
+						var verts = model.GetVertices();
+						var idx = model.GetIndices();
+						if ( verts is null || idx is null || idx.Length < 3 ) continue;
+						if ( proceduralTris + idx.Length / 3 > MaxProceduralTris ) continue;
+						proceduralTris += idx.Length / 3;
+						var mats = model.Materials;
+						items.Add( new SceneItem
+						{
+							World = ToMatrix( so.Transform ),
+							Vertices = verts,
+							Indices = idx,
+							Material = !string.IsNullOrEmpty( overrideMat ) ? overrideMat : (mats.Length > 0 ? mats[0]?.Name : null)
+						} );
+						MarkBaked( so );
+						stats.Procedural++;
+					}
+				}
+				catch { /* model not readable yet */ }
+			}
 		}
 
 		hash = ComputeSceneStaticHash( scene );
 		return items;
 	}
 
-	static Extraction ExtractSceneItems( List<SceneItem> items, int lodBias, CancellationToken ct )
+	static void AppendTerrain( Extraction output, TerrainSnapshot t )
 	{
-		var output = new Extraction();
+		int res = t.Resolution;
+		int step = Math.Max( 1, (res - 1 + 255) / 256 );
+		float cellSize = t.TerrainSize / res;
+		float hScale = t.TerrainHeight / ushort.MaxValue;
+		var heights = t.HeightMap;
+		var control = t.ControlMap;
+		var matKeys = t.MatKeys;
+		var matIds = new uint[matKeys.Length];
+		for ( int i = 0; i < matKeys.Length; i++ )
+			matIds[i] = output.InternMaterial( matKeys[i] ?? "__terrain__default" );
+
+		int SampleIdx( int x, int y ) => Math.Clamp( x, 0, res - 1 ) + Math.Clamp( y, 0, res - 1 ) * res;
+		Vector3 LocalPos( int x, int y )
+		{
+			int sx = Math.Clamp( x, 0, res - 1 );
+			int sy = Math.Clamp( y, 0, res - 1 );
+			return new Vector3( sx * cellSize, sy * cellSize, heights[sx + sy * res] * hScale );
+		}
+		Vector3 LocalNormal( int x, int y )
+		{
+			float hL = heights[SampleIdx( x - step, y )] * hScale;
+			float hR = heights[SampleIdx( x + step, y )] * hScale;
+			float hD = heights[SampleIdx( x, y - step )] * hScale;
+			float hU = heights[SampleIdx( x, y + step )] * hScale;
+			float span = 2f * step * cellSize;
+			var n = new Vector3( hL - hR, hD - hU, span );
+			return n.LengthSquared > 1e-8f ? n.Normal : Vector3.Up;
+		}
+		Vector3 ToWorld( Vector3 lp )
+		{
+			var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( lp.x, lp.y, lp.z ), t.World );
+			return new Vector3( wp.X, wp.Y, wp.Z );
+		}
+		Vector3 ToWorldN( Vector3 ln, Vector3 fallback )
+		{
+			var wn = System.Numerics.Vector3.TransformNormal( new System.Numerics.Vector3( ln.x, ln.y, ln.z ), t.World );
+			return ValidOrFaceNormal( wn, fallback );
+		}
+
+		void EmitTri( Vector3 a, Vector3 b, Vector3 c, Vector2 uvA, Vector2 uvB, Vector2 uvC, Vector3 nA, Vector3 nB, Vector3 nC, uint matId )
+		{
+			var faceN = Vector3.Cross( b - a, c - a );
+			if ( faceN.LengthSquared < 0.01f ) { output.MicroCulledTris++; return; }
+			var fn = faceN.Normal;
+			float baseU = MathF.Floor( MathF.Min( uvA.x, MathF.Min( uvB.x, uvC.x ) ) );
+			float baseV = MathF.Floor( MathF.Min( uvA.y, MathF.Min( uvB.y, uvC.y ) ) );
+			output.Vertices.Add( a );
+			output.Vertices.Add( b );
+			output.Vertices.Add( c );
+			output.TriMaterial.Add( matId );
+			output.TriUvs.Add( new Bvh.TriUv
+			{
+				Uv0 = PackHalf2( uvA.x - baseU, uvA.y - baseV ),
+				Uv1 = PackHalf2( uvB.x - baseU, uvB.y - baseV ),
+				Uv2 = PackHalf2( uvC.x - baseU, uvC.y - baseV )
+			} );
+			output.TriBlends.Add( default );
+			output.TriNormals.Add( new Bvh.TriNormal
+			{
+				N0 = PackNormalHalf2( ToWorldN( nA, fn ) ),
+				N1 = PackNormalHalf2( ToWorldN( nB, fn ) ),
+				N2 = PackNormalHalf2( ToWorldN( nC, fn ) )
+			} );
+		}
+
+		for ( int y = 0; y < res - 1; y += step )
+		{
+			int y1 = Math.Min( y + step, res - 1 );
+			for ( int x = 0; x < res - 1; x += step )
+			{
+				int x1 = Math.Min( x + step, res - 1 );
+				uint matId = matIds[0];
+				if ( control is not null && control.Length >= res * res )
+				{
+					int ci = SampleIdx( x + (x1 - x) / 2, y + (y1 - y) / 2 );
+					var cm = new CompactTerrainMaterial( control[ci] );
+					if ( cm.IsHole ) continue;
+					int mid = cm.BlendFactor < 128 ? cm.BaseTextureId : cm.OverlayTextureId;
+					if ( mid >= 0 && mid < matIds.Length ) matId = matIds[mid];
+				}
+
+				var lp00 = LocalPos( x, y );
+				var lp10 = LocalPos( x1, y );
+				var lp11 = LocalPos( x1, y1 );
+				var lp01 = LocalPos( x, y1 );
+				var p00 = ToWorld( lp00 );
+				var p10 = ToWorld( lp10 );
+				var p11 = ToWorld( lp11 );
+				var p01 = ToWorld( lp01 );
+				var n00 = LocalNormal( x, y );
+				var n10 = LocalNormal( x1, y );
+				var n11 = LocalNormal( x1, y1 );
+				var n01 = LocalNormal( x, y1 );
+				const float InvTile = 1f / 256f;
+				var uv00 = new Vector2( lp00.x * InvTile, lp00.y * InvTile );
+				var uv10 = new Vector2( lp10.x * InvTile, lp10.y * InvTile );
+				var uv11 = new Vector2( lp11.x * InvTile, lp11.y * InvTile );
+				var uv01 = new Vector2( lp01.x * InvTile, lp01.y * InvTile );
+				EmitTri( p00, p10, p11, uv00, uv10, uv11, n00, n10, n11, matId );
+				EmitTri( p00, p11, p01, uv00, uv11, uv01, n00, n11, n01, matId );
+			}
+		}
+	}
+
+	static ExtractMapKey MakeDedupKey( string path, NMatrix world ) =>
+		new( (path ?? "").ToLowerInvariant(), (int)MathF.Round( world.M41 ), (int)MathF.Round( world.M42 ), (int)MathF.Round( world.M43 ) );
+
+	readonly record struct ExtractMapKey( string Path, int X, int Y, int Z );
+
+	static Extraction ExtractSceneItems( List<SceneItem> items, int lodBias, CancellationToken ct, Extraction output = null )
+	{
+		output ??= new Extraction();
 
 		foreach ( var item in items )
 		{
 			ct.ThrowIfCancellationRequested();
 
+			if ( item.Terrain is not null )
+			{
+				AppendTerrain( output, item.Terrain );
+				continue;
+			}
+
 			if ( item.File is not null )
 			{
+				if ( item.CheckMapDedup && output.MapObjectKeys.Contains( MakeDedupKey( item.ModelPath, item.World ) ) )
+					continue;
 				ModelFile model = null;
 				try { model = item.File.GetAwaiter().GetResult(); } catch { }
 				if ( model is null ) continue;
 				int maxLod = Math.Max( 0, model.LodCount - 1 );
-				bool foliage = IsFoliagePath( item.ModelPath );
-				int lod = Math.Min( maxLod, lodBias > 0 ? lodBias - 1 : 0 );
-				AppendModel( output, model, item.World, lod, foliage ? 0.5f : 0.01f );
+				bool foliage = !item.IsAggregate && IsFoliagePath( item.ModelPath );
+				if ( item.InstanceWorlds is { Length: > 0 } instWorlds )
+				{
+					int lod = Math.Min( maxLod, lodBias > 0 ? lodBias : 0 );
+					float minArea = foliage ? 0.5f : (lodBias > 0 ? 0.25f : 0.01f);
+					for ( int ii = 0; ii < instWorlds.Length; ii++ )
+						AppendModel( output, model, instWorlds[ii], lod, minArea, null, item.OverrideMaterial );
+				}
+				else
+				{
+					// AggregateRenderer / SceneAggregateObject fragments index draw calls 1:1 at LOD 0.
+					int lod = item.IsAggregate ? 0 : Math.Min( maxLod, lodBias > 0 ? lodBias - 1 : 0 );
+					AppendModel( output, model, item.World, lod, foliage ? 0.5f : 0.01f, item.FragmentWorlds, item.OverrideMaterial );
+				}
 				continue;
 			}
 
-			if ( item.Vertices is null || item.Indices is null ) continue;
-			uint matId = output.InternMaterial( item.Material );
-			var verts = item.Vertices;
-			var idx = item.Indices;
-			for ( int i = 0; i + 2 < idx.Length; i += 3 )
+			void AppendRawMesh( Vertex[] verts, uint[] idx, string matPath, NMatrix world )
 			{
-				int i0 = (int)idx[i], i1 = (int)idx[i + 1], i2 = (int)idx[i + 2];
-				if ( i0 >= verts.Length || i1 >= verts.Length || i2 >= verts.Length ) continue;
-				var p0 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i0].Position.x, verts[i0].Position.y, verts[i0].Position.z ), item.World );
-				var p1 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i1].Position.x, verts[i1].Position.y, verts[i1].Position.z ), item.World );
-				var p2 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i2].Position.x, verts[i2].Position.y, verts[i2].Position.z ), item.World );
-				var a = new Vector3( p0.X, p0.Y, p0.Z );
-				var b = new Vector3( p1.X, p1.Y, p1.Z );
-				var c = new Vector3( p2.X, p2.Y, p2.Z );
-				if ( Vector3.Cross( b - a, c - a ).LengthSquared < 0.01f ) { output.MicroCulledTris++; continue; }
-				var uv0 = new Vector2( verts[i0].TexCoord0.x, verts[i0].TexCoord0.y );
-				var uv1 = new Vector2( verts[i1].TexCoord0.x, verts[i1].TexCoord0.y );
-				var uv2 = new Vector2( verts[i2].TexCoord0.x, verts[i2].TexCoord0.y );
-				float baseU = MathF.Floor( MathF.Min( uv0.x, MathF.Min( uv1.x, uv2.x ) ) );
-				float baseV = MathF.Floor( MathF.Min( uv0.y, MathF.Min( uv1.y, uv2.y ) ) );
-				output.Vertices.Add( a );
-				output.Vertices.Add( b );
-				output.Vertices.Add( c );
-				output.TriMaterial.Add( matId );
-				output.TriUvs.Add( new Bvh.TriUv
+				if ( verts is null || idx is null || idx.Length < 3 ) return;
+				if ( ShouldSkipMaterial( matPath ) )
 				{
-					Uv0 = PackHalf2( uv0.x - baseU, uv0.y - baseV ),
-					Uv1 = PackHalf2( uv1.x - baseU, uv1.y - baseV ),
-					Uv2 = PackHalf2( uv2.x - baseU, uv2.y - baseV )
-				} );
-				output.TriBlends.Add( default );
-				var faceN = Vector3.Cross( b - a, c - a ).Normal;
-				output.TriNormals.Add( new Bvh.TriNormal
+					output.SkippedHelperTris += idx.Length / 3;
+					if ( IsWaterMaterial( matPath ) )
+					{
+						int step = Math.Max( 1, (idx.Length / 3 / 64) * 3 );
+						for ( int i = 0; i < idx.Length; i += step )
+						{
+							int vi = (int)idx[i];
+							if ( (uint)vi >= (uint)verts.Length ) continue;
+							var p = verts[vi].Position;
+							var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( p.x, p.y, p.z ), world );
+							output.AddWaterPoint( wp.X, wp.Y, wp.Z );
+						}
+					}
+					else if ( IsGlassMaterial( matPath ) && output.GlassTris.Count < 4096 * 3 )
+					{
+						for ( int i = 0; i + 2 < idx.Length && output.GlassTris.Count < 4096 * 3; i += 3 )
+						{
+							int i0 = (int)idx[i], i1 = (int)idx[i + 1], i2 = (int)idx[i + 2];
+							if ( (uint)i0 >= (uint)verts.Length || (uint)i1 >= (uint)verts.Length || (uint)i2 >= (uint)verts.Length ) continue;
+							var p0 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i0].Position.x, verts[i0].Position.y, verts[i0].Position.z ), world );
+							var p1 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i1].Position.x, verts[i1].Position.y, verts[i1].Position.z ), world );
+							var p2 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i2].Position.x, verts[i2].Position.y, verts[i2].Position.z ), world );
+							var ga = new Vector3( p0.X, p0.Y, p0.Z );
+							var gab = new Vector3( p1.X, p1.Y, p1.Z ) - ga;
+							var gac = new Vector3( p2.X, p2.Y, p2.Z ) - ga;
+							if ( Vector3.Cross( gab, gac ).LengthSquared < 16.0f ) continue;
+							output.GlassTris.Add( new Vector4( ga.x, ga.y, ga.z, 0f ) );
+							output.GlassTris.Add( new Vector4( gab.x, gab.y, gab.z, 0f ) );
+							output.GlassTris.Add( new Vector4( gac.x, gac.y, gac.z, 0f ) );
+						}
+					}
+					return;
+				}
+
+				uint matId = output.InternMaterial( matPath );
+				for ( int i = 0; i + 2 < idx.Length; i += 3 )
 				{
-					N0 = PackNormalHalf2( ValidOrFaceNormal( TransformSceneNormal( verts[i0].Normal, item.World ), faceN ) ),
-					N1 = PackNormalHalf2( ValidOrFaceNormal( TransformSceneNormal( verts[i1].Normal, item.World ), faceN ) ),
-					N2 = PackNormalHalf2( ValidOrFaceNormal( TransformSceneNormal( verts[i2].Normal, item.World ), faceN ) )
-				} );
+					int i0 = (int)idx[i], i1 = (int)idx[i + 1], i2 = (int)idx[i + 2];
+					if ( (uint)i0 >= (uint)verts.Length || (uint)i1 >= (uint)verts.Length || (uint)i2 >= (uint)verts.Length ) continue;
+					var p0 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i0].Position.x, verts[i0].Position.y, verts[i0].Position.z ), world );
+					var p1 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i1].Position.x, verts[i1].Position.y, verts[i1].Position.z ), world );
+					var p2 = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( verts[i2].Position.x, verts[i2].Position.y, verts[i2].Position.z ), world );
+					var a = new Vector3( p0.X, p0.Y, p0.Z );
+					var b = new Vector3( p1.X, p1.Y, p1.Z );
+					var c = new Vector3( p2.X, p2.Y, p2.Z );
+					if ( Vector3.Cross( b - a, c - a ).LengthSquared < 0.01f ) { output.MicroCulledTris++; continue; }
+					var uv0 = new Vector2( verts[i0].TexCoord0.x, verts[i0].TexCoord0.y );
+					var uv1 = new Vector2( verts[i1].TexCoord0.x, verts[i1].TexCoord0.y );
+					var uv2 = new Vector2( verts[i2].TexCoord0.x, verts[i2].TexCoord0.y );
+					float baseU = MathF.Floor( MathF.Min( uv0.x, MathF.Min( uv1.x, uv2.x ) ) );
+					float baseV = MathF.Floor( MathF.Min( uv0.y, MathF.Min( uv1.y, uv2.y ) ) );
+					output.Vertices.Add( a );
+					output.Vertices.Add( b );
+					output.Vertices.Add( c );
+					output.TriMaterial.Add( matId );
+					output.TriUvs.Add( new Bvh.TriUv
+					{
+						Uv0 = PackHalf2( uv0.x - baseU, uv0.y - baseV ),
+						Uv1 = PackHalf2( uv1.x - baseU, uv1.y - baseV ),
+						Uv2 = PackHalf2( uv2.x - baseU, uv2.y - baseV )
+					} );
+					output.TriBlends.Add( default );
+					var faceN = Vector3.Cross( b - a, c - a ).Normal;
+					output.TriNormals.Add( new Bvh.TriNormal
+					{
+						N0 = PackNormalHalf2( ValidOrFaceNormal( TransformSceneNormal( verts[i0].Normal, world ), faceN ) ),
+						N1 = PackNormalHalf2( ValidOrFaceNormal( TransformSceneNormal( verts[i1].Normal, world ), faceN ) ),
+						N2 = PackNormalHalf2( ValidOrFaceNormal( TransformSceneNormal( verts[i2].Normal, world ), faceN ) )
+					} );
+				}
 			}
+
+			if ( item.Draws is { Count: > 0 } draws )
+			{
+				for ( int di = 0; di < draws.Count; di++ )
+					AppendRawMesh( draws[di].Vertices, draws[di].Indices, draws[di].Material, item.World );
+				continue;
+			}
+
+			AppendRawMesh( item.Vertices, item.Indices, item.Material, item.World );
 		}
 
 		return output;
@@ -1167,6 +1918,7 @@ public sealed class SoftRTBvh : IDisposable
 		public readonly Dictionary<string, uint> MaterialIndex = new( StringComparer.OrdinalIgnoreCase );
 		public readonly List<WaterSlab> WaterBounds = new();
 		public readonly List<Vector4> GlassTris = new();
+		public readonly HashSet<ExtractMapKey> MapObjectKeys = new();
 		public int SkippedHelperTris;
 		public int MicroCulledTris;
 		public int BlendTris;
@@ -1205,6 +1957,7 @@ public sealed class SoftRTBvh : IDisposable
 	static bool ShouldSkipMaterial( string path )
 	{
 		if ( string.IsNullOrEmpty( path ) ) return false;
+		if ( path.StartsWith( "__terrain__", StringComparison.Ordinal ) ) return false;
 		var p = path.ToLowerInvariant();
 		return p.Contains( "toolsskybox" )
 			|| p.Contains( "toolsnodraw" )
@@ -1258,6 +2011,7 @@ public sealed class SoftRTBvh : IDisposable
 					var model = ReadCached( obj.Model );
 					if ( model is null ) continue;
 					var world = obj.Transform * origin;
+					output.MapObjectKeys.Add( MakeDedupKey( obj.Model, world ) );
 					var isFoliage = IsFoliagePath( obj.Model );
 					// Avoid forcing lodBias+1 on foliage: Source 2 LOD2 bushes collapse into giant flat cards that cast triangular artifacts.
 					int maxLod = Math.Max( 0, model.LodCount - 1 );
@@ -1273,14 +2027,23 @@ public sealed class SoftRTBvh : IDisposable
 					if ( model is null ) continue;
 					var isFoliage = IsFoliagePath( agg.Model );
 					int maxLod = Math.Max( 0, model.LodCount - 1 );
-					int lod = isFoliage ? Math.Min( maxLod, lodBias ) : 0;
-					float minAreaSq = isFoliage ? 0.5f : 0.01f;
+					int lod = Math.Min( maxLod, lodBias );
+					// Single-LOD map aggregates hold millions of <2 sq in bolt/pebble/wire micro-tris (LengthSquared = 4*area^2).
+					// Culling <2 sq in (16.0) slashes BVH memory & ray traversal cost while preserving all bars, beams, and walls.
+					float minAreaSq = isFoliage ? 0.5f : (lodBias >= 2 ? 36.0f : (lodBias >= 1 ? 16.0f : 0.01f));
 					AppendModel( output, model, origin, lod, minAreaSq );
 				}
 			}
 		}
 
 		return output;
+	}
+
+	static bool IsWaterMaterialOrShader( string matPath, string shaderName )
+	{
+		if ( IsWaterMaterial( matPath ) ) return true;
+		if ( string.IsNullOrEmpty( shaderName ) ) return false;
+		return IsWaterMaterial( shaderName );
 	}
 
 	static bool IsWaterMaterial( string path )
@@ -1291,9 +2054,16 @@ public sealed class SoftRTBvh : IDisposable
 			|| p.Contains( "bottle" ) || p.Contains( "tank" ) || p.Contains( "pump" )
 			|| p.Contains( "hydrant" ) || p.Contains( "decal" ) || p.Contains( "stain" )
 			|| p.Contains( "sand" ) || p.Contains( "mud" ) || p.Contains( "tower" )
-			|| p.Contains( "sign" ) || p.Contains( "wood" ) || p.Contains( "concrete" ) )
+			|| p.Contains( "sign" ) || p.Contains( "wood" ) || p.Contains( "concrete" )
+			|| p.Contains( "boat" ) || p.Contains( "ship" ) || p.Contains( "chair" )
+			|| p.Contains( "foliage" ) || p.Contains( "plant" ) || p.Contains( "grass" )
+			|| p.Contains( "bush" ) || p.Contains( "tree" ) || p.Contains( "leaf" )
+			|| p.Contains( "marsh" ) || p.Contains( "reed" ) || p.Contains( "cattail" )
+			|| p.Contains( "rush" ) || p.Contains( "fern" ) || p.Contains( "bark" )
+			|| p.Contains( "rock" ) || p.Contains( "stone" ) || p.Contains( "moss" ) )
 			return false;
-		return p.Contains( "water" ) || p.Contains( "liquid" );
+		return p.Contains( "water" ) || p.Contains( "liquid" ) || p.Contains( "ocean" )
+			|| p.Contains( "lagoon" ) || p.Contains( "lake" ) || p.Contains( "river" ) || p.Contains( "pond" );
 	}
 
 	static bool IsMirrorOrPolished( string path )
@@ -1353,7 +2123,7 @@ public sealed class SoftRTBvh : IDisposable
 		return p.Contains( "glass" ) || p.Contains( "window" );
 	}
 
-	static void AppendModel( Extraction output, ModelFile file, NMatrix world, int targetLod, float minAreaSq )
+	static void AppendModel( Extraction output, ModelFile file, NMatrix world, int targetLod, float minAreaSq, NMatrix[] fragmentWorlds = null, string overrideMaterial = null )
 	{
 		// Fall back to LOD 0 if a mesh has no draw entries at targetLod.
 		int chosenLod = targetLod;
@@ -1368,12 +2138,15 @@ public sealed class SoftRTBvh : IDisposable
 		{
 			if ( !file.DrawsAtLod( m, chosenLod ) ) continue;
 			var mesh = file.Meshes[m];
+			int drawIdx = 0;
 			foreach ( var call in mesh.DrawCalls )
 			{
+				var callWorld = (fragmentWorlds is not null && drawIdx < fragmentWorlds.Length) ? fragmentWorlds[drawIdx] : world;
+				drawIdx++;
 				if ( call.Primitive != PrimitiveKind.Triangles || call.IndexCount < 3 || call.VertexBuffers.Count == 0 )
 					continue;
 
-				var matPath = file.MaterialFor( call.Material, 0 );
+				var matPath = !string.IsNullOrEmpty( overrideMaterial ) ? overrideMaterial : file.MaterialFor( call.Material, 0 );
 				if ( ShouldSkipMaterial( matPath ) )
 				{
 					output.SkippedHelperTris += call.IndexCount / 3;
@@ -1397,7 +2170,7 @@ public sealed class SoftRTBvh : IDisposable
 									var at = wibOffset + (call.StartIndex + i) * wsize;
 									var idx = wsize == 2 ? BitConverter.ToUInt16( wdata, at ) : (int)BitConverter.ToUInt32( wdata, at );
 									var p = wverts.Read( wpos, wfirst + idx );
-									var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( p.X, p.Y, p.Z ), world );
+									var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( p.X, p.Y, p.Z ), callWorld );
 									output.AddWaterPoint( wp.X, wp.Y, wp.Z );
 								}
 							}
@@ -1425,7 +2198,7 @@ public sealed class SoftRTBvh : IDisposable
 										var at = gibOffset + (call.StartIndex + i + k) * gsize;
 										var idx = gsize == 2 ? BitConverter.ToUInt16( gdata, at ) : (int)BitConverter.ToUInt32( gdata, at );
 										var p = gverts.Read( gpos, gfirst + idx );
-										var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( p.X, p.Y, p.Z ), world );
+										var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( p.X, p.Y, p.Z ), callWorld );
 										var gv = new Vector3( wp.X, wp.Y, wp.Z );
 										if ( k == 0 ) ga = gv; else if ( k == 1 ) gb = gv; else gc = gv;
 									}
@@ -1506,7 +2279,7 @@ public sealed class SoftRTBvh : IDisposable
 						var at = ibOffset + (call.StartIndex + i + k) * size;
 						var index = size == 2 ? BitConverter.ToUInt16( data, at ) : (int)BitConverter.ToUInt32( data, at );
 						var p = vertices.Read( position, firstVertex + index );
-						var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( p.X, p.Y, p.Z ), world );
+						var wp = System.Numerics.Vector3.Transform( new System.Numerics.Vector3( p.X, p.Y, p.Z ), callWorld );
 						var v = new Vector3( wp.X, wp.Y, wp.Z );
 						if ( k == 0 ) a = v;
 						else if ( k == 1 ) b = v;
@@ -1536,7 +2309,7 @@ public sealed class SoftRTBvh : IDisposable
 						if ( normVerts is not null && normField is { } nfd )
 						{
 							// Uniform-scale instance rotation of the object-space vertex normal (map/prop instances).
-							var wn = System.Numerics.Vector3.TransformNormal( ReadVertexNormal( normVerts, nfd, normFirstVertex + index ), world );
+							var wn = System.Numerics.Vector3.TransformNormal( ReadVertexNormal( normVerts, nfd, normFirstVertex + index ), callWorld );
 							if ( k == 0 ) vn0 = wn;
 							else if ( k == 1 ) vn1 = wn;
 							else vn2 = wn;
@@ -1667,7 +2440,7 @@ public sealed class SoftRTBvh : IDisposable
 
 	struct MaterialStats
 	{
-		public bool HasFile, HasNormal, HasRma, HasMetal, HasRough, HasAo, HasEmissive;
+		public bool HasFile, HasNormal, HasRma, HasMetal, HasRough, HasAo, HasEmissive, TwoSided;
 	}
 
 	static Texture MakeMaterialOriginTex( BorealisVulkanRenderBackend backend, string path, ReadOnlySpan<string> candidates, int slot, string tag )
@@ -1835,8 +2608,22 @@ public sealed class SoftRTBvh : IDisposable
 
 	// Zero-readback GPU atlas material resolver: reads compiled MaterialFile directly from Borealis (including all
 	// Workshop VPK materials where Material.Load returns null!) and queues exact per-texel albedo + PBR packing jobs.
-	static (Vector4 AlbedoRough, Vector4 MetalEmissive, Texture SrcTex, PbrBlitJob PbrJob, Vector4 LayerParam, MaterialStats Stats) ResolveMaterialFast( string path, int slot, BorealisVulkanRenderBackend backend )
+	static (Vector4 AlbedoRough, Vector4 MetalEmissive, Texture SrcTex, PbrBlitJob PbrJob, Vector4 LayerParam, MaterialStats Stats) ResolveMaterialFast( string path, int slot, BorealisVulkanRenderBackend backend, Dictionary<string, TerrainMatInfo> terrainMats = null )
 	{
+		if ( terrainMats is not null && !string.IsNullOrEmpty( path ) && terrainMats.TryGetValue( path, out var tm ) )
+		{
+			var h = HeuristicMaterial( tm.ResourcePath );
+			var bcr = tm.BcrTexture is { IsError: false, Width: > 0, Height: > 0 } ? tm.BcrTexture : null;
+			return (
+				new Vector4( h.AlbedoRough.x, h.AlbedoRough.y, h.AlbedoRough.z, 0.85f ),
+				new Vector4( Math.Clamp( tm.Metalness, 0f, 1f ), 0f, 0f, 0f ),
+				bcr,
+				null,
+				new Vector4( 1f / MathF.Max( tm.UvScale, 0.01f ), 1f / MathF.Max( tm.UvScale, 0.01f ), 0.5f, 0f ),
+				default
+			);
+		}
+
 		var fallback = HeuristicMaterial( path );
 		Vector3 albedo = new( fallback.AlbedoRough.x, fallback.AlbedoRough.y, fallback.AlbedoRough.z );
 		float roughness = fallback.AlbedoRough.w;
@@ -1871,6 +2658,10 @@ public sealed class SoftRTBvh : IDisposable
 				else if ( sh.Contains( "generic" ) ) packMode = 1;
 
 				bool isFoliageLeaf = sh.Contains( "foliage" ) && !sh.Contains( "bark" );
+				stats.TwoSided = isFoliageLeaf
+					|| ReadInt( mf, "F_RENDER_BACKFACES", 0 ) != 0
+					|| ReadInt( mf, "F_DOUBLESIDED", 0 ) != 0
+					|| ReadInt( mf, "F_TWO_SIDED", 0 ) != 0;
 				bool isAlphaTest = ReadInt( mf, "F_ALPHA_TEST", 0 ) != 0 || ReadInt( mf, "UseAlphaTest", 0 ) != 0;
 				bool isTranslucent = ReadInt( mf, "F_TRANSLUCENT", 0 ) != 0;
 				bool isAdditive = ReadInt( mf, "F_ADDITIVE_BLEND", 0 ) != 0;
@@ -1889,6 +2680,11 @@ public sealed class SoftRTBvh : IDisposable
 					emissiveMaskMode = 2.0f;
 					emissiveScale = 0.0f;
 				}
+
+				// Real compiled material: do not leak name-heuristic metallic (0.45) or emissive (1.8 for "fire" pipes!)
+				// into authored materials that have neither g_flMetalness nor F_UNLIT / F_SELF_ILLUM.
+				metallic = 0.0f;
+				emissiveScale = 0.0f;
 
 				float roughScale = Math.Clamp( ReadFloat( mf, "g_flRoughnessScaleFactor", 1.0f ), 0.1f, 3.0f );
 				float minFloor = packMode == 4 ? Math.Clamp( ReadFloat( mf, "g_flMinRoughness", 0.5f ), 0.04f, 0.98f ) : 0.04f;
@@ -1912,7 +2708,9 @@ public sealed class SoftRTBvh : IDisposable
 					bool useAniso = ReadInt( mf, "F_ANISOTROPIC_GLOSS", 0 ) != 0;
 					bool useMetalTex = ReadInt( mf, "F_METALNESS_TEXTURE", 0 ) != 0 && ReadInt( mf, "F_CLOTH_SHADING", 0 ) == 0;
 					bool useAlpha = ReadInt( mf, "F_ALPHA_TEST", 0 ) != 0 || ReadInt( mf, "F_TRANSLUCENT", 0 ) != 0;
-					bool useSelfIllum = ReadInt( mf, "F_SELF_ILLUM", 0 ) != 0;
+					bool useSelfIllum = ReadInt( mf, "F_SELF_ILLUM", 0 ) != 0
+						|| ReadInt( mf, "F_EMISSIVE", 0 ) != 0
+						|| ReadInt( mf, "F_EMISSION", 0 ) != 0;
 
 					nTex = MakeMaterialOriginTex( backend, path, ["g_tNormal", "g_tNormalA"], slot, "n" );
 					if ( nTex is not null ) { srcMask |= 2; stats.HasNormal = true; hasRealRoughMap = true; }
@@ -1943,7 +2741,7 @@ public sealed class SoftRTBvh : IDisposable
 					if ( aoTex is not null ) { srcMask |= 32; stats.HasAo = true; }
 					else if ( isSimple && !useMetalTex && srcTex is not null ) { extra |= 4; stats.HasAo = true; }
 
-					if ( ReadInt( mf, "F_UNLIT", 0 ) != 0 || sh.Contains( "unlit" ) )
+					if ( ReadInt( mf, "F_UNLIT", 0 ) != 0 || sh.Contains( "unlit" ) || sh.Contains( "emissive" ) )
 					{
 						emissiveScale = MathF.Max( emissiveScale, 1.6f );
 						emissiveMaskMode = 0.0f;
@@ -1951,22 +2749,18 @@ public sealed class SoftRTBvh : IDisposable
 
 					if ( useSelfIllum )
 					{
-						eTex = MakeMaterialOriginTex( backend, path, ["g_tSelfIllumMask"], slot, "e" );
+						eTex = MakeMaterialOriginTex( backend, path, ["g_tSelfIllumMask", "g_tEmission", "g_tEmissive", "g_tEmissionMap", "g_tEmissiveMap", "g_tSelfIllum"], slot, "e" );
 						if ( eTex is not null )
 						{
 							srcMask |= 64;
 							stats.HasEmissive = true;
-							float siScale = Math.Clamp( ReadFloat( mf, "g_flSelfIllumScale", 1.0f ), 0f, 16f );
+							float siScale = Math.Clamp( ReadFloat( mf, "g_flSelfIllumScale", ReadFloat( mf, "g_flEmissionPower", ReadFloat( mf, "g_flEmissionStrength", ReadFloat( mf, "g_flEmissionEnergy", ReadFloat( mf, "g_flSelfIllumStrength", 1.0f ) ) ) ) ), 0f, 16f );
 							float siBright = Math.Clamp( ReadFloat( mf, "g_flSelfIllumBrightness", 0.0f ), -4f, 4f );
-							var siTint = ReadVec3( mf, "g_vSelfIllumTint", Vector3.One );
+							var siTint = ReadVec3( mf, "g_vSelfIllumTint", ReadVec3( mf, "g_vEmissionColor", ReadVec3( mf, "g_vEmissiveColor", Vector3.One ) ) );
 							float tintLuma = Math.Clamp( MathF.Max( siTint.x, MathF.Max( siTint.y, siTint.z ) ), 0.1f, 2.0f );
 							emissiveScale = Math.Clamp( MathF.Pow( 2f, siBright ) * siScale * tintLuma, 0f, 6.0f );
 							emissiveMaskMode = 1.0f;
 						}
-					}
-					else if ( IsEmissiveMaterialName( path ) )
-					{
-						emissiveScale = MathF.Max( emissiveScale, 1.6f );
 					}
 				}
 				else if ( packMode == 1 ) // standard.shader: generic (Packing == 2)
@@ -1993,30 +2787,26 @@ public sealed class SoftRTBvh : IDisposable
 						hasRealRoughMap = true;
 					}
 
-					if ( ReadInt( mf, "F_UNLIT", 0 ) != 0 || sh.Contains( "unlit" ) )
+					if ( ReadInt( mf, "F_UNLIT", 0 ) != 0 || sh.Contains( "unlit" ) || sh.Contains( "emissive" ) )
 					{
 						emissiveScale = MathF.Max( emissiveScale, 1.6f );
 						emissiveMaskMode = 0.0f;
 					}
 
-					if ( ReadInt( mf, "F_SELF_ILLUM", 0 ) != 0 )
+					if ( ReadInt( mf, "F_SELF_ILLUM", 0 ) != 0 || ReadInt( mf, "F_EMISSIVE", 0 ) != 0 || ReadInt( mf, "F_EMISSION", 0 ) != 0 )
 					{
-						eTex = MakeMaterialOriginTex( backend, path, ["g_tSelfIllumMask"], slot, "e" );
+						eTex = MakeMaterialOriginTex( backend, path, ["g_tSelfIllumMask", "g_tEmission", "g_tEmissive", "g_tEmissionMap", "g_tEmissiveMap", "g_tSelfIllum"], slot, "e" );
 						if ( eTex is not null )
 						{
 							srcMask |= 64;
 							stats.HasEmissive = true;
-							float siScale = Math.Clamp( ReadFloat( mf, "g_flSelfIllumScale", 1.0f ), 0f, 16f );
+							float siScale = Math.Clamp( ReadFloat( mf, "g_flSelfIllumScale", ReadFloat( mf, "g_flEmissionPower", ReadFloat( mf, "g_flEmissionStrength", ReadFloat( mf, "g_flEmissionEnergy", ReadFloat( mf, "g_flSelfIllumStrength", 1.0f ) ) ) ) ), 0f, 16f );
 							float siBright = Math.Clamp( ReadFloat( mf, "g_flSelfIllumBrightness", 0.0f ), -4f, 4f );
-							var siTint = ReadVec3( mf, "g_vSelfIllumTint", Vector3.One );
+							var siTint = ReadVec3( mf, "g_vSelfIllumTint", ReadVec3( mf, "g_vEmissionColor", ReadVec3( mf, "g_vEmissiveColor", Vector3.One ) ) );
 							float tintLuma = Math.Clamp( MathF.Max( siTint.x, MathF.Max( siTint.y, siTint.z ) ), 0.1f, 2.0f );
 							emissiveScale = Math.Clamp( MathF.Pow( 2f, siBright ) * siScale * tintLuma, 0f, 6.0f );
 							emissiveMaskMode = 1.0f;
 						}
-					}
-					else if ( IsEmissiveMaterialName( path ) )
-					{
-						emissiveScale = MathF.Max( emissiveScale, 1.6f );
 					}
 				}
 				else if ( packMode == 2 || packMode == 3 ) // blendable.shader (v1 & v0)
@@ -2051,7 +2841,9 @@ public sealed class SoftRTBvh : IDisposable
 				};
 			}
 
-			// 3. Opportunistically sample tiny 1x1 mips for GI fallback average albedo (and scalar fallback if no GPU map).
+			// 3. Only fall back to Material.Load + GetPixels when compiled MaterialFile or GPU color blit is unavailable;
+			//    Material.Load permanently pins materials and GetPixels triggers CPU readback staging for every texture.
+			if ( !stats.HasFile || srcTex is null )
 			try
 			{
 				var mat = Material.Load( path );

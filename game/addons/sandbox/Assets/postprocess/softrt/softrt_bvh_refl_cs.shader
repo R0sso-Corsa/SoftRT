@@ -21,14 +21,20 @@ Mode( Default );
 #include "softrt_sky_common.slangh"
 
 StructuredBuffer<float4> g_DynamicLights < Attribute( "DynamicLights" ); >;
+StructuredBuffer<float4> g_EmissiveLights < Attribute( "EmissiveLights" ); >;
+StructuredBuffer<float4> g_ParticleLights < Attribute( "ParticleLights" ); >;
+StructuredBuffer<float4> g_BeamSegments < Attribute( "BeamSegments" ); >;
 StructuredBuffer<float4> g_FireSpheres < Attribute( "FireSpheres" ); >; // 2 float4s/sphere: (pos, radius), (rgb, emissive)
 StructuredBuffer<BvhNode> g_GlassNodes < Attribute( "GlassNodes" ); >;
 StructuredBuffer<BvhTriangle> g_GlassBvhTris < Attribute( "GlassBvhTris" ); >;
+StructuredBuffer<float4> g_WaterPlanes < Attribute( "WaterPlanes" ); >; // 2 float4s/plane: (minX, minY, maxX, maxY), (z, depth, wavePad, customShader)
 
 Texture2D<float4> InNormal < Attribute( "InNormal" ); >;
 Texture2D<float4> InMat < Attribute( "InMat" ); >;
+Texture2D<float4> InShadowPenumbra < Attribute( "InShadowPenumbra" ); >;
 Texture2D<float4> PrevLitColor < Attribute( "PrevLitColor" ); >;
 RWTexture2D<float4> OutRefl < Attribute( "OutRefl" ); >;
+RWTexture2D<float4> OutRefr < Attribute( "OutRefr" ); >; // a: 0=none, (0..1]=water edge, (1..2]=1+glass transmit weight
 
 float3 SunDirection < Attribute( "SunDirection" ); Default3( 0.45, 0.35, 0.82 ); >;
 float3 SunColor < Attribute( "SunColor" ); Default3( 2.8, 2.6, 2.25 ); >;
@@ -47,15 +53,32 @@ int EnableEntityReflections < Attribute( "EnableEntityReflections" ); Default( 1
 int HasPrevLit < Attribute( "HasPrevLit" ); Default( 0 ); >;
 int DynamicLightCount < Attribute( "DynamicLightCount" ); Default( 0 ); >;
 float DynamicLightScale < Attribute( "DynamicLightScale" ); Default( 1.2 ); >;
+int EnableEmissiveLights < Attribute( "EnableEmissiveLights" ); Default( 0 ); >;
+float EmissiveStrength < Attribute( "EmissiveStrength" ); Default( 1.0 ); >;
+int ParticleLightCount < Attribute( "ParticleLightCount" ); Default( 0 ); >;
+int BeamSegmentCount < Attribute( "BeamSegmentCount" ); Default( 0 ); >;
 int FireSphereCount < Attribute( "FireSphereCount" ); Default( 0 ); >;
 int EnableGlassReflections < Attribute( "EnableGlassReflections" ); Default( 1 ); >;
 float GlassReflectivity < Attribute( "GlassReflectivity" ); Default( 1.0 ); >;
+int EnableRefraction < Attribute( "EnableRefraction" ); Default( 1 ); >;
+float RefractionStrength < Attribute( "RefractionStrength" ); Default( 1.0 ); >;
+float WaterIor < Attribute( "WaterIor" ); Default( 1.333 ); >;
+float GlassIor < Attribute( "GlassIor" ); Default( 1.52 ); >;
+float WaterAbsorption < Attribute( "WaterAbsorption" ); Default( 1.0 ); >;
+float WaterTime < Attribute( "WaterTime" ); Default( 0.0 ); >;
 int GlassTriCount < Attribute( "GlassTriCount" ); Default( 0 ); >;
 int GlassNodeCount < Attribute( "GlassNodeCount" ); Default( 0 ); >;
 float4 GlassBoundsMin < Attribute( "GlassBoundsMin" ); Default4( 0.0, 0.0, 0.0, 0.0 ); >;
 float4 GlassBoundsMax < Attribute( "GlassBoundsMax" ); Default4( 0.0, 0.0, 0.0, 0.0 ); >;
+int WaterPlaneCount < Attribute( "WaterPlaneCount" ); Default( 0 ); >;
+int EnableDynamicShadows < Attribute( "EnableDynamicShadows" ); Default( 1 ); >;
 
 static const float SOFTRT_PI = 3.14159265;
+
+float lumaRefl( float3 c )
+{
+	return dot( c, float3( 0.2126729, 0.7151522, 0.0721750 ) );
+}
 
 float Hash01( uint2 p, uint seed )
 {
@@ -174,13 +197,284 @@ bool HitSphereRefl( float3 ro, float3 rd, float3 center, float r, float minT, in
 	return true;
 }
 
-float3 EvalReflDynamicLights( float3 pos, float3 origin, float3 normalWs )
+bool HitBeamCapsuleRefl( float3 ro, float3 rd, float3 a, float3 b, float r, float minT, inout float bestT, out float3 outN )
 {
-	int count = clamp( DynamicLightCount, 0, 128 );
+	outN = -rd;
+	float3 ab = b - a;
+	float ab2 = dot( ab, ab );
+	if ( ab2 < 0.25 )
+		return false;
+	float3 ao = ro - a;
+	float rdab = dot( rd, ab );
+	float rdao = dot( rd, ao );
+	float abao = dot( ab, ao );
+	float denom = ab2 - rdab * rdab;
+	float ts = denom > 1e-5 ? clamp( ( abao - rdao * rdab ) / denom, 0.0, 1.0 ) : 0.0;
+	float3 closest = a + ab * ts;
+	float tr = dot( closest - ro, rd );
+	if ( tr <= minT || tr >= bestT )
+		return false;
+	float3 diff = ( ro + rd * tr ) - closest;
+	if ( dot( diff, diff ) > r * r )
+		return false;
+	bestT = tr;
+	float dLen = length( diff );
+	outN = dLen > 1e-4 ? ( diff / dLen ) : -rd;
+	return true;
+}
+
+bool IntersectWaterPlaneRefl( float3 ro, float3 rd, float minT, inout float bestT, out float3 outPos, out float3 outN )
+{
+	outPos = 0.0;
+	outN = float3( 0.0, 0.0, 1.0 );
+	if ( rd.z >= -1e-4 )
+		return false;
+	int count = clamp( WaterPlaneCount, 0, 16 );
+	bool found = false;
+	for ( int i = 0; i < count; i++ )
+	{
+		float4 bounds = g_WaterPlanes[i * 2];
+		float4 meta = g_WaterPlanes[i * 2 + 1];
+		float wz = meta.x;
+		if ( ro.z <= wz + 0.5 )
+			continue;
+		float t = ( wz - ro.z ) / rd.z;
+		if ( t <= minT || t >= bestT )
+			continue;
+		float3 hit = ro + rd * t;
+		if ( hit.x >= bounds.x - 16.0 && hit.x <= bounds.z + 16.0 && hit.y >= bounds.y - 16.0 && hit.y <= bounds.w + 16.0 )
+		{
+			bestT = t;
+			outPos = hit;
+			outN = float3( 0.0, 0.0, 1.0 );
+			found = true;
+		}
+	}
+	return found;
+}
+
+bool TraceReflShadowAnyHit( float3 origin, float3 dir, float maxDist, bool hasLightPos, float3 lightPos )
+{
+	if ( TraceBvhAnyHitAlpha( origin, dir, maxDist ) )
+		return true;
+	if ( EnableEntityReflections != 0 && EnableDynamicShadows != 0 && HasDynScene != 0 )
+		return TraceDynAnyHitExcludeHost( origin, dir, 1.5, maxDist, hasLightPos, lightPos );
+	return false;
+}
+
+struct ReflHitInfo
+{
+	bool anyHit;
+	bool unlitEmissive;
+	bool isWater;
+	float t;
+	float3 pos;
+	float3 n;
+	float3 albedo;
+	float rough;
+	float metal;
+	float ao;
+	float emissive;
+};
+
+// Trace one ray against EVERYTHING in the scene: static alpha-tested BVH, dynamic skinned meshes
+// (1st/3rd-person player, clothing, weapons, NPCs, ragdolls), all 192 rigid prop/vehicle instances,
+// water slabs, emissive beams, fire/explosion spheres, and glowing particle orbs.
+void TraceReflScene( float3 origin, float3 rd, float maxT, bool includeWater, out ReflHitInfo outHit )
+{
+	outHit = (ReflHitInfo)0;
+	outHit.t = maxT;
+	outHit.n = float3( 0.0, 0.0, 1.0 );
+	outHit.rough = 0.75;
+	outHit.ao = 1.0;
+
+	float bestT = maxT;
+	float3 invRd = 1.0 / rd;
+
+	Bvh::Hit hit;
+	uint triIdx;
+	if ( TraceBvhAlphaTested( origin, rd, bestT, hit, triIdx, false ) )
+	{
+		bestT = hit.Distance;
+		outHit.anyHit = true;
+		outHit.t = bestT;
+		outHit.pos = origin + rd * bestT;
+		outHit.n = SoftRtSmoothNormal( triIdx, hit.Barycentrics, hit.Normal );
+		if ( dot( outHit.n, -rd ) < 0.0 )
+			outHit.n = -outHit.n;
+		float3 hitNormalTs;
+		SoftRtSampleLayeredMaterial( hit.Id, triIdx, hit.Barycentrics, EnableTexturedRefl != 0, EnablePbrMaterials != 0, outHit.albedo, outHit.rough, outHit.metal, outHit.ao, outHit.emissive, hitNormalTs );
+		if ( EnableTexturedRefl != 0 && HasBvhNormalAtlas != 0 )
+			outHit.n = SoftRtNormalTsToWs( triIdx, outHit.n, hitNormalTs );
+	}
+
+	if ( EnableEntityReflections != 0 && HasDynScene != 0 && DynSkinNodeCount > 0 && RayHitsAabb( origin, invRd, DynSkinBoundsMin.xyz, DynSkinBoundsMax.xyz, 1.5, bestT ) )
+	{
+		uint dMatId;
+		float3 dN;
+		float2 dBary;
+		BvhTriUv dUv;
+		if ( TraceDynBlas( g_DynSkinNodes, g_DynSkinTris, g_DynSkinUvs, 0, 0, DynSkinNodeCount, origin, rd, 1.5, bestT, dMatId, dN, dBary, dUv ) )
+		{
+			outHit.anyHit = true;
+			outHit.unlitEmissive = false;
+			outHit.isWater = false;
+			outHit.t = bestT;
+			outHit.pos = origin + rd * bestT;
+			outHit.n = dot( dN, -rd ) < 0.0 ? -dN : dN;
+			SampleDynMaterial( dMatId, dBary, dUv, float3( 1.0, 1.0, 1.0 ), outHit.albedo, outHit.rough, outHit.metal, outHit.emissive );
+			outHit.ao = 1.0;
+		}
+	}
+
+	if ( EnableEntityReflections != 0 && HasDynScene != 0 && DynInstanceCount > 0 )
+	{
+		int instCount = clamp( DynInstanceCount, 0, 192 );
+		[loop]
+		for ( int ii = 0; ii < instCount; ii++ )
+		{
+			DynInstance inst = g_DynInstances[ii];
+			if ( !RayHitsAabb( origin, invRd, inst.WorldMin.xyz, inst.WorldMax.xyz, 1.5, bestT ) )
+				continue;
+			float3 lo = float3(
+				dot( float4( origin, 1.0 ), inst.InvRow0 ),
+				dot( float4( origin, 1.0 ), inst.InvRow1 ),
+				dot( float4( origin, 1.0 ), inst.InvRow2 ) );
+			float3 ld = float3(
+				dot( rd, inst.InvRow0.xyz ),
+				dot( rd, inst.InvRow1.xyz ),
+				dot( rd, inst.InvRow2.xyz ) );
+
+			uint dMatId;
+			float3 localN;
+			float2 dBary;
+			BvhTriUv dUv;
+			if ( TraceDynBlas( g_DynRigidNodes, g_DynRigidTris, g_DynRigidUvs, (int)inst.Meta.x, (int)inst.Meta.y, (int)inst.Meta.z, lo, ld, 1.5, bestT, dMatId, localN, dBary, dUv ) )
+			{
+				float3 wN = normalize( localN.x * inst.InvRow0.xyz + localN.y * inst.InvRow1.xyz + localN.z * inst.InvRow2.xyz );
+				outHit.anyHit = true;
+				outHit.unlitEmissive = false;
+				outHit.isWater = false;
+				outHit.t = bestT;
+				outHit.pos = origin + rd * bestT;
+				outHit.n = dot( wN, -rd ) < 0.0 ? -wN : wN;
+				SampleDynMaterial( dMatId, dBary, dUv, inst.Tint.rgb, outHit.albedo, outHit.rough, outHit.metal, outHit.emissive );
+				outHit.ao = 1.0;
+			}
+		}
+	}
+
+	if ( includeWater && WaterPlaneCount > 0 )
+	{
+		float3 wPos, wN;
+		if ( IntersectWaterPlaneRefl( origin, rd, 1.5, bestT, wPos, wN ) )
+		{
+			outHit.anyHit = true;
+			outHit.unlitEmissive = false;
+			outHit.isWater = true;
+			outHit.t = bestT;
+			outHit.pos = wPos;
+			outHit.n = wN;
+			outHit.albedo = float3( 0.02, 0.08, 0.11 );
+			outHit.rough = 0.03;
+			outHit.metal = 0.0;
+			outHit.ao = 1.0;
+			outHit.emissive = 0.0;
+		}
+	}
+
+	if ( EnableEntityReflections != 0 && FireSphereCount > 0 )
+	{
+		int fCount = clamp( FireSphereCount, 0, 16 );
+		[loop]
+		for ( int fi = 0; fi < fCount; fi++ )
+		{
+			float4 f0 = g_FireSpheres[fi * 2 + 0];
+			float4 f1 = g_FireSpheres[fi * 2 + 1];
+			float3 tmpN = outHit.n;
+			if ( HitSphereRefl( origin, rd, f0.xyz, f0.w, 1.5, bestT, tmpN ) )
+			{
+				outHit.anyHit = true;
+				outHit.unlitEmissive = true;
+				outHit.isWater = false;
+				outHit.t = bestT;
+				outHit.pos = origin + rd * bestT;
+				outHit.n = tmpN;
+				outHit.albedo = f1.rgb;
+				outHit.emissive = max( f1.w, 1.0 );
+			}
+		}
+	}
+
+	if ( EnableEmissiveLights != 0 && EmissiveStrength > 0.001 )
+	{
+		int bsCount = clamp( BeamSegmentCount, 0, 16 );
+		[loop]
+		for ( int bi = 0; bi < bsCount; bi++ )
+		{
+			float4 s0 = g_BeamSegments[bi * 3 + 0];
+			float4 s1 = g_BeamSegments[bi * 3 + 1];
+			float4 s2 = g_BeamSegments[bi * 3 + 2];
+			float3 tmpN;
+			if ( HitBeamCapsuleRefl( origin, rd, s0.xyz, s1.xyz, 1.6, 1.5, bestT, tmpN ) )
+			{
+				outHit.anyHit = true;
+				outHit.unlitEmissive = true;
+				outHit.isWater = false;
+				outHit.t = bestT;
+				outHit.pos = origin + rd * bestT;
+				outHit.n = tmpN;
+				outHit.albedo = max( s2.rgb, 0.0 ) * EmissiveStrength;
+				outHit.emissive = 2.8;
+			}
+		}
+
+		int ptCount = clamp( ParticleLightCount, 0, 32 );
+		[loop]
+		for ( int pi = 0; pi < ptCount; pi++ )
+		{
+			float4 p0 = g_ParticleLights[pi * 2 + 0];
+			float4 r0 = g_ParticleLights[pi * 2 + 1];
+			float orbR = clamp( p0.w * 0.03, 0.6, 2.2 );
+			float3 tmpN = outHit.n;
+			if ( HitSphereRefl( origin, rd, p0.xyz, orbR, 1.5, bestT, tmpN ) )
+			{
+				outHit.anyHit = true;
+				outHit.unlitEmissive = true;
+				outHit.isWater = false;
+				outHit.t = bestT;
+				outHit.pos = origin + rd * bestT;
+				outHit.n = tmpN;
+				outHit.albedo = max( r0.rgb, 0.0 ) * EmissiveStrength;
+				outHit.emissive = 2.4;
+			}
+		}
+	}
+}
+
+float3 EvalReflDynamicLights( float3 pos, float3 origin, float3 normalWs, float3 viewDir, float rough, float3 f0, out float3 outSpec )
+{
+	outSpec = 0.0;
+	int count = clamp( DynamicLightCount, 0, 256 );
 	if ( count <= 0 )
 		return 0.0;
 
-	float3 accum = 0.0;
+	// Pixel-local top-6 selection ranked by actual received irradiance at the reflection hit.
+	// Traces static BVH occlusion for every kept light (including baked lamps with fixture pull-back)
+	// so camera-order sorting never swaps shadow slots or leaks blocked lamps through walls.
+	static const int MAX_SEL_REFL = 6;
+	int topIdx[MAX_SEL_REFL];
+	float topScore[MAX_SEL_REFL];
+	[unroll]
+	for ( int k = 0; k < MAX_SEL_REFL; k++ )
+	{
+		topIdx[k] = -1;
+		topScore[k] = 0.0;
+	}
+	int minSlot = 0;
+	float minScore = 0.0;
+	float maxScore = 0.0;
+
 	[loop]
 	for ( int i = 0; i < count; i++ )
 	{
@@ -203,7 +497,6 @@ float3 EvalReflDynamicLights( float3 pos, float3 origin, float3 normalWs )
 
 		int flags = (int)( v1.w + 0.5 );
 		bool isSpot = ( flags & 1 ) != 0;
-		bool lightCastsShadows = ( flags & 2 ) != 0;
 
 		float distSq = max( dist * dist, 1.0 );
 		float atten0 = isSpot ? 0.0 : max( v2.x, 0.0 );
@@ -219,18 +512,163 @@ float3 EvalReflDynamicLights( float3 pos, float3 origin, float3 normalWs )
 			atten *= cone;
 		}
 
-		if ( max( v1.r, max( v1.g, v1.b ) ) * atten <= 0.002 )
+		float score = max( v1.r, max( v1.g, v1.b ) ) * atten * ndotl;
+		if ( score <= 0.002 )
 			continue;
 
-		if ( lightCastsShadows )
+		maxScore = max( maxScore, score );
+		if ( score > minScore )
 		{
-			float pull = min( 6.0, dist * 0.2 );
-			if ( TraceBvhAnyHitAlpha( origin, lDir, max( dist - pull, 0.5 ) ) )
-				continue;
+			topIdx[minSlot] = i;
+			topScore[minSlot] = score;
+			minSlot = 0;
+			minScore = topScore[0];
+			[unroll]
+			for ( int k = 1; k < MAX_SEL_REFL; k++ )
+			{
+				if ( topScore[k] < minScore )
+				{
+					minScore = topScore[k];
+					minSlot = k;
+				}
+			}
 		}
-
-		accum += v1.rgb * ( atten * ndotl * DynamicLightScale );
 	}
+
+	float3 accum = 0.0;
+	if ( maxScore > 0.0 )
+	{
+		float minKeepScore = max( 0.002, maxScore * 0.01 );
+		[loop]
+		for ( int s = 0; s < MAX_SEL_REFL; s++ )
+		{
+			int li = topIdx[s];
+			if ( li < 0 || topScore[s] < minKeepScore )
+				continue;
+
+			int baseIdx = li * 4;
+			float4 v0 = g_DynamicLights[baseIdx + 0];
+			float4 v1 = g_DynamicLights[baseIdx + 1];
+			float4 v2 = g_DynamicLights[baseIdx + 2];
+			float4 v3 = g_DynamicLights[baseIdx + 3];
+
+			int flags = (int)( v1.w + 0.5 );
+			bool isSpot = ( flags & 1 ) != 0;
+			bool lightCastsShadows = ( flags & 2 ) != 0;
+
+			float3 toLight = v0.xyz - pos;
+			float dist = length( toLight );
+			float3 lDir = toLight / max( dist, 1e-4 );
+			float ndotl = saturate( dot( normalWs, lDir ) );
+			float distSq = max( dist * dist, 1.0 );
+			float atten0 = isSpot ? 0.0 : max( v2.x, 0.0 );
+			float denom = max( atten0 + dist * v3.z + distSq * v3.w, 1e-4 );
+			float atten = saturate( 1.0 / denom - v2.w );
+			if ( isSpot )
+			{
+				float cosAng = dot( -lDir, normalize( v2.xyz ) );
+				atten *= saturate( ( cosAng - v3.y ) / max( v3.x - v3.y, 0.005 ) );
+			}
+
+			float pull = lightCastsShadows ? min( 6.0, dist * 0.2 ) : min( 18.0, dist * 0.35 );
+			if ( TraceReflShadowAnyHit( origin, lDir, max( dist - pull, 0.5 ), true, v0.xyz ) )
+				continue;
+
+			float3 lCol = v1.rgb * ( atten * DynamicLightScale );
+			accum += lCol * ndotl;
+			if ( EnablePbrMaterials != 0 && rough < 0.65 )
+				outSpec += f0 * lCol * EvalReflGgxSpec( normalWs, viewDir, lDir, rough );
+		}
+	}
+	if ( EnableEmissiveLights != 0 && EmissiveStrength > 0.001 )
+	{
+		uint emCount = min( (uint)max( g_EmissiveLights[32].x, 0.0 ), 16u );
+		[loop]
+		for ( uint ei = 0u; ei < emCount; ei++ )
+		{
+			float4 p0 = g_EmissiveLights[ei * 2u + 0u];
+			float4 r0 = g_EmissiveLights[ei * 2u + 1u];
+			bool isVmEm = r0.w > 0.5;
+			float3 toL = p0.xyz - pos;
+			float dist = length( toL );
+			float rad = max( p0.w, isVmEm ? 36.0 : 64.0 );
+			if ( dist >= rad )
+				continue;
+			float3 lDir = dist > 1e-3 ? ( toL / dist ) : normalWs;
+			float ndotl = saturate( dot( normalWs, lDir ) );
+			if ( ndotl <= 0.005 )
+				continue;
+			float win = saturate( 1.0 - dist / rad );
+			float att = ( 1.0 / ( 1.0 + max( dist * dist, isVmEm ? 100.0 : 160.0 ) / ( rad * rad * 0.065 ) ) ) * win * win;
+			accum += max( r0.rgb, 0.0 ) * ( EmissiveStrength * att * ndotl * ( isVmEm ? 0.55 : 1.2 ) );
+		}
+		int ptCount = clamp( ParticleLightCount, 0, 32 );
+		[loop]
+		for ( int pi = 0; pi < ptCount; pi++ )
+		{
+			float4 p0 = g_ParticleLights[pi * 2 + 0];
+			float4 r0 = g_ParticleLights[pi * 2 + 1];
+			bool isNear = r0.w > 0.5;
+			float3 toL = p0.xyz - pos;
+			float dist = length( toL );
+			float rad = max( p0.w, 32.0 );
+			if ( dist >= rad )
+				continue;
+			float3 lDir = dist > 1e-3 ? ( toL / dist ) : normalWs;
+			float ndotl = saturate( dot( normalWs, lDir ) );
+			if ( ndotl <= 0.005 )
+				continue;
+			float win = saturate( 1.0 - dist / rad );
+			float att = ( 1.0 / ( 1.0 + max( dist * dist, isNear ? 80.0 : 120.0 ) / ( rad * rad * 0.065 ) ) ) * win * win;
+			accum += max( r0.rgb, 0.0 ) * ( EmissiveStrength * att * ndotl * ( isNear ? 0.65 : 1.0 ) );
+		}
+		int bsCount = clamp( BeamSegmentCount, 0, 16 );
+		int curId = -1;
+		float bestDist = 1e20;
+		float3 bestQ = 0.0, bestRgb = 0.0;
+		float bestRad = 0.0;
+		[loop]
+		for ( int bi = 0; bi <= bsCount; bi++ )
+		{
+			int segId = -2;
+			float3 a = 0.0, b = 0.0, rgb = 0.0;
+			float rad = 0.0;
+			if ( bi < bsCount )
+			{
+				float4 s0 = g_BeamSegments[bi * 3 + 0];
+				float4 s1 = g_BeamSegments[bi * 3 + 1];
+				float4 s2 = g_BeamSegments[bi * 3 + 2];
+				a = s0.xyz; b = s1.xyz; rad = max( s0.w, 64.0 );
+				rgb = max( s2.rgb, 0.0 ) * EmissiveStrength;
+				segId = (int)( s2.w + 0.5 );
+			}
+			if ( curId >= 0 && segId != curId )
+			{
+				if ( bestDist < bestRad )
+				{
+					float3 lDir = bestDist > 1e-3 ? ( ( bestQ - pos ) / bestDist ) : normalWs;
+					float ndotl = saturate( dot( normalWs, lDir ) );
+					if ( ndotl > 0.005 )
+					{
+						float win = saturate( 1.0 - bestDist / bestRad );
+						float att = ( 22.0 / ( bestDist + 22.0 ) ) * win * win;
+						accum += bestRgb * ( att * ndotl * 0.85 );
+					}
+				}
+				bestDist = 1e20;
+			}
+			if ( bi < bsCount )
+			{
+				curId = segId;
+				float3 ab = b - a;
+				float bt = saturate( dot( pos - a, ab ) / max( dot( ab, ab ), 1e-4 ) );
+				float3 q = a + ab * bt;
+				float d = length( q - pos );
+				if ( d < bestDist ) { bestDist = d; bestQ = q; bestRgb = rgb; bestRad = rad; }
+			}
+		}
+	}
+	outSpec = min( outSpec, 4.0 );
 	return min( accum, 6.0 );
 }
 
@@ -376,6 +814,59 @@ bool TraceSsr( float3 origin, float3 reflDir, float surfaceZ, bool isWater, floa
 	return false;
 }
 
+float3 ShadeReflHit( ReflHitInfo h, float3 incomingDir, float3 sunDir )
+{
+	if ( !h.anyHit )
+	{
+		float3 skyFb = EvalSky( incomingDir, sunDir );
+		float3 skyReal;
+		float skyConf;
+		if ( SampleScreenSky( incomingDir, skyReal, skyConf ) )
+			return lerp( skyFb, skyReal, skyConf );
+		return skyFb;
+	}
+	if ( h.unlitEmissive )
+		return h.albedo * max( h.emissive, 1.0 );
+
+	float3 hitDiff = h.albedo * lerp( 1.0, 0.45, h.metal );
+	float ndotl = saturate( dot( h.n, sunDir ) );
+	// Gate outdoor sky fill with a short sky-openness ray (static + dynamic!) so enclosed dark interiors never glow in reflections.
+	float nightRefl = saturate( SkyStars );
+	float3 ambientFill = lerp( float3( 0.03, 0.03, 0.035 ), float3( 0.003, 0.004, 0.007 ), nightRefl );
+	if ( h.t < 2000.0 )
+	{
+		float3 skyRayDir = normalize( h.n * 0.35 + float3( 0.0, 0.0, 1.0 ) );
+		if ( !TraceReflShadowAnyHit( h.pos + h.n * 0.5, skyRayDir, 1500.0, false, 0.0 ) )
+			ambientFill = lerp( SkyHorizon, SkyZenith, 0.5 ) * ( 0.38 * lerp( 1.0, 0.06, nightRefl ) );
+	}
+	else
+	{
+		ambientFill = lerp( SkyHorizon, SkyZenith, 0.5 ) * ( 0.30 * lerp( 1.0, 0.06, nightRefl ) );
+	}
+	float3 lit = hitDiff * ( ambientFill * lerp( 0.25, 1.0, h.ao ) );
+	if ( h.emissive > 0.01 )
+		lit += h.albedo * ( h.emissive * 2.0 );
+	float3 f0Hit = h.isWater
+		? float3( 0.02, 0.02, 0.02 )
+		: lerp( float3( 0.04, 0.04, 0.04 ), max( h.albedo, float3( 0.35, 0.35, 0.35 ) ), h.metal );
+	if ( ndotl > 0.01 )
+	{
+		if ( !TraceReflShadowAnyHit( h.pos + h.n * 0.5, sunDir, 10000.0, false, 0.0 ) )
+		{
+			lit += hitDiff * SunColor * ndotl;
+			if ( EnablePbrMaterials != 0 && h.rough < 0.65 )
+				lit += f0Hit * SunColor * EvalReflGgxSpec( h.n, -incomingDir, sunDir, h.rough );
+		}
+	}
+	if ( DynamicLightCount > 0 || ( EnableEmissiveLights != 0 && EmissiveStrength > 0.001 ) )
+	{
+		float3 dynSpec;
+		float3 dynDiff = EvalReflDynamicLights( h.pos, h.pos + h.n * 0.5, h.n, -incomingDir, h.rough, f0Hit, dynSpec );
+		lit += hitDiff * dynDiff + dynSpec;
+	}
+	return lit;
+}
+
 [numthreads( 8, 8, 1 )]
 [shader( "compute" )] void MainCs( uint3 id : SV_DispatchThreadID )
 {
@@ -391,6 +882,7 @@ bool TraceSsr( float3 origin, float3 reflDir, float surfaceZ, bool isWater, floa
 	if ( nW == 0 || nH == 0 || dW == 0 || dH == 0 )
 	{
 		OutRefl[id.xy] = 0.0;
+		OutRefr[id.xy] = 0.0;
 		return;
 	}
 
@@ -400,10 +892,17 @@ bool TraceSsr( float3 origin, float3 reflDir, float surfaceZ, bool isWater, floa
 	if ( normData.w <= 0.0 )
 	{
 		OutRefl[id.xy] = 0.0;
+		OutRefr[id.xy] = 0.0;
 		return;
 	}
 
-	float4 matData = InMat.Load( int3( nPx, 0 ) ); // roughness, metallic, emissive, kind (0=dyn, 1=bvh, 2..3=water + shore fade)
+	float4 matData = InMat.Load( int3( nPx, 0 ) ); // roughness, metallic, emissive, kind (0=dyn, 1=bvh, 2..3=water, 4=custom water shader)
+	if ( matData.w >= 3.5 )
+	{
+		OutRefl[id.xy] = 0.0;
+		OutRefr[id.xy] = 0.0;
+		return;
+	}
 	bool isWater = matData.w > 1.5;
 	float waterEdge = isWater ? smoothstep( 0.0, 1.0, saturate( matData.w - 2.0 ) ) : 1.0;
 	float rawRough = isWater ? 0.03 : ( EnablePbrMaterials != 0 ? matData.x : 0.78 );
@@ -441,29 +940,38 @@ bool TraceSsr( float3 origin, float3 reflDir, float surfaceZ, bool isWater, floa
 	if ( !isWater && !isGlass && roughness >= RoughnessCutoff && forceGloss < 0.01 )
 	{
 		OutRefl[id.xy] = 0.0;
+		OutRefr[id.xy] = 0.0;
 		return;
 	}
 
 	float3 normalWs = geomN;
-	if ( !isWater && !isGlass && EnableTexturedRefl != 0 && HasBvhNormalAtlas != 0 && ( roughness < RoughnessCutoff || forceGloss >= 0.01 ) )
+	if ( !isWater && !isGlass && EnableTexturedRefl != 0 && HasBvhNormalAtlas != 0 && camDist < 1800.0 && ( roughness < min( RoughnessCutoff, 0.30 ) || forceGloss >= 0.01 ) )
 	{
-		// Re-trace the primary ray to recover the normal-mapped surface normal so glossy/metallic reflections break across bumps & seams!
-		Bvh::Hit rpHit;
-		uint rpTriIdx;
-		if ( TraceBvhAlphaTested( g_vCameraPositionWs, -viewDir, camDist * 1.08 + 24.0, rpHit, rpTriIdx, false ) )
+		// Reuse Pass 1's stored primary surface identity (matId, triIdx>>10, triIdx&1023) to recover
+		// the normal-mapped reflection normal with 1 triangle intersection instead of a full BVH re-trace!
+		float4 sp = InShadowPenumbra.Load( int3( id.xy, 0 ) );
+		if ( sp.y >= 0.0 && sp.z >= 0.0 && sp.w >= 0.0 )
 		{
-			float rpTol = max( 16.0, camDist * 0.06 );
-			if ( abs( rpHit.Distance - camDist ) <= rpTol )
+			uint rpMatId = (uint)round( sp.y );
+			uint rpTriIdx = ( (uint)round( sp.z ) << 10 ) | (uint)round( sp.w );
+			float rpDist;
+			float2 rpBary;
+			float3 rpTriNorm;
+			if ( SoftRtHitStoredTri( rpTriIdx, g_vCameraPositionWs, -viewDir, camDist * 1.08 + 24.0, rpDist, rpBary, rpTriNorm ) )
 			{
-				float3 smoothN = SoftRtSmoothNormal( rpTriIdx, rpHit.Barycentrics, rpHit.Normal );
-				if ( dot( smoothN, viewDir ) < 0.0 )
-					smoothN = -smoothN;
-				float3 sAlbedo, sNormalTs;
-				float sRough, sMetal, sAo, sEmissive;
-				SoftRtSampleLayeredMaterial( rpHit.Id, rpTriIdx, rpHit.Barycentrics, true, EnablePbrMaterials != 0, sAlbedo, sRough, sMetal, sAo, sEmissive, sNormalTs );
-				float3 bumpN = SoftRtNormalTsToWs( rpTriIdx, smoothN, sNormalTs );
-				if ( dot( bumpN, geomN ) > 0.35 )
-					normalWs = bumpN;
+				float rpTol = max( 16.0, camDist * 0.06 );
+				if ( abs( rpDist - camDist ) <= rpTol )
+				{
+					float3 smoothN = SoftRtSmoothNormal( rpTriIdx, rpBary, rpTriNorm );
+					if ( dot( smoothN, viewDir ) < 0.0 )
+						smoothN = -smoothN;
+					float3 sAlbedo, sNormalTs;
+					float sRough, sMetal, sAo, sEmissive;
+					SoftRtSampleLayeredMaterial( rpMatId, rpTriIdx, rpBary, true, EnablePbrMaterials != 0, sAlbedo, sRough, sMetal, sAo, sEmissive, sNormalTs );
+					float3 bumpN = SoftRtNormalTsToWs( rpTriIdx, smoothN, sNormalTs );
+					if ( dot( bumpN, geomN ) > 0.35 )
+						normalWs = normalize( lerp( smoothN, bumpN, 0.50 ) );
+				}
 			}
 		}
 	}
@@ -478,10 +986,25 @@ bool TraceSsr( float3 origin, float3 reflDir, float surfaceZ, bool isWater, floa
 			? saturate( max( fresnel * 1.15, 0.06 ) * GlassReflectivity )
 			: saturate( lerp( fresnel, max( fresnel, 0.75 ), forceGloss ) * smoothFade * ( 1.0 - roughness * 0.75 ) ) );
 
+	if ( !isWater && !isGlass && reflWeight < 0.01 )
+	{
+		OutRefl[id.xy] = 0.0;
+		OutRefr[id.xy] = 0.0;
+		return;
+	}
+
 	float3 reflDir = reflect( -viewDir, normalWs );
 	// Never shoot water reflection rays downward into the submerged pool floor.
 	if ( isWater && reflDir.z < 0.01 )
 		reflDir = normalize( float3( reflDir.xy, 0.01 ) );
+	// Keep normal-mapped reflection rays strictly above the geometric surface so mortar/grout seams
+	// never aim grazing rays straight into the floor and produce #000000 self-hit speckles.
+	else if ( !isWater )
+	{
+		float dGeom = dot( reflDir, geomN );
+		if ( dGeom < 0.03 )
+			reflDir = normalize( reflDir + geomN * ( 0.06 - dGeom ) );
+	}
 
 	float lobe = ( isWater || isGlass ) ? 0.0 : ( roughness * roughness * 0.16 * ( 1.0 - forceGloss ) );
 	if ( lobe > 0.002 )
@@ -506,163 +1029,118 @@ bool TraceSsr( float3 origin, float3 reflDir, float surfaceZ, bool isWater, floa
 	float ssrConf = 0.0;
 	TraceSsr( origin, reflDir, worldPos.z, isWater, camDist, int( dW ), int( dH ), ssrCol, ssrConf );
 
-	// 2. Fall back seamlessly to alpha-tested textured 3D BVH + off-screen dynamic entity OBBs/fire spheres
-	//    + articulated 1st/3rd-person player bone capsules + real skybox sampling!
+	// 2. Fall back seamlessly to full-scene BVH tracing (static alpha-tested BVH, dynamic skinned
+	//    1st/3rd-person player + clothing + weapons + NPCs, all 192 rigid prop/vehicle instances,
+	//    water slabs, glass panes, emissive beams, fire/explosion spheres, glowing particles,
+	//    dynamic shadow rays, real skybox sampling, and 1-bounce mirror/water/glass/chrome reflections).
 	float3 bvhCol = 0.0;
 	if ( ssrConf < 0.90 )
 	{
-		float bestT = lerp( 24000.0, 6000.0, smoothstep( 0.12, 0.45, roughness ) );
-		float3 invReflDir = 1.0 / reflDir;
-		bool anyHit = false;
-		bool hitUnlitEmissive = false;
-		float3 hitPos = 0.0;
-		float3 hitN = float3( 0.0, 0.0, 1.0 );
-		float3 albedo = 0.0;
-		float hitRough = 0.75;
-		float hitMetal = 0.0;
-		float hitAo = 1.0;
-		float hitEmissive = 0.0;
+		float bestT = lerp( 32000.0, 12000.0, smoothstep( 0.12, 0.45, roughness ) );
+		ReflHitInfo pHit;
+		TraceReflScene( origin, reflDir, bestT, true, pHit );
+		bvhCol = ShadeReflHit( pHit, reflDir, sunDir );
 
-		Bvh::Hit hit;
-		uint triIdx;
-		if ( TraceBvhAlphaTested( origin, reflDir, bestT, hit, triIdx, false ) )
+		// 1-bounce reflection-of-reflection when a mirror/shiny object sees water or smooth chrome/mirrors.
+		if ( pHit.anyHit && !pHit.unlitEmissive && ( pHit.isWater || ( pHit.metal > 0.65 && pHit.rough < 0.25 ) ) )
 		{
-			bestT = hit.Distance;
-			anyHit = true;
-			hitPos = origin + reflDir * hit.Distance;
-			hitN = SoftRtSmoothNormal( triIdx, hit.Barycentrics, hit.Normal );
-			if ( dot( hitN, -reflDir ) < 0.0 )
-				hitN = -hitN;
-			float3 hitNormalTs;
-			SoftRtSampleLayeredMaterial( hit.Id, triIdx, hit.Barycentrics, EnableTexturedRefl != 0, EnablePbrMaterials != 0, albedo, hitRough, hitMetal, hitAo, hitEmissive, hitNormalTs );
-			if ( EnableTexturedRefl != 0 && HasBvhNormalAtlas != 0 )
-				hitN = SoftRtNormalTsToWs( triIdx, hitN, hitNormalTs );
+			float3 secDir = reflect( reflDir, pHit.n );
+			if ( pHit.isWater && secDir.z < 0.01 )
+				secDir = normalize( float3( secDir.xy, 0.01 ) );
+			float secNdotV = saturate( dot( pHit.n, -reflDir ) );
+			float3 secF0 = pHit.isWater ? float3( 0.02, 0.02, 0.02 ) : max( pHit.albedo, float3( 0.35, 0.35, 0.35 ) );
+			float3 secF = secF0 + ( 1.0 - secF0 ) * pow( 1.0 - secNdotV, 5.0 );
+			ReflHitInfo sHit;
+			TraceReflScene( pHit.pos + pHit.n * 1.2, secDir, 16000.0, false, sHit );
+			float3 secCol = ShadeReflHit( sHit, secDir, sunDir );
+			float secW = pHit.isWater ? 0.85 : saturate( ( 1.0 - pHit.rough * 2.5 ) * 0.88 );
+			bvhCol = lerp( bvhCol, secCol, secF * secW );
 		}
 
-		// Trace real-time skinned textured geometry (1st/3rd-person player + clothing + held weapon + NPCs/ragdolls)!
-		if ( EnableEntityReflections != 0 && HasDynScene != 0 && DynSkinNodeCount > 0 && RayHitsAabb( origin, invReflDir, DynSkinBoundsMin.xyz, DynSkinBoundsMax.xyz, 1.5, bestT ) )
+		// Glass panes intersecting the reflection ray reflect the scene/sky via Fresnel over the transmitted hit behind them.
+		float maxGlassT = pHit.anyHit ? pHit.t : bestT;
+		float gT;
+		float3 gN;
+		if ( IntersectGlassTris( origin, reflDir, maxGlassT, gT, gN ) )
 		{
-			uint dMatId;
-			float3 dN;
-			float2 dBary;
-			BvhTriUv dUv;
-			if ( TraceDynBlas( g_DynSkinNodes, g_DynSkinTris, g_DynSkinUvs, 0, 0, DynSkinNodeCount, origin, reflDir, 1.5, bestT, dMatId, dN, dBary, dUv ) )
-			{
-				anyHit = true;
-				hitPos = origin + reflDir * bestT;
-				hitN = dot( dN, -reflDir ) < 0.0 ? -dN : dN;
-				SampleDynMaterial( dMatId, dBary, dUv, float3( 1.0, 1.0, 1.0 ), albedo, hitRough, hitMetal, hitEmissive );
-				hitAo = 1.0;
-				hitUnlitEmissive = false;
-			}
-		}
-
-		// Trace real-time cached full-detail textured rigid prop/vehicle/weapon TLAS instances!
-		if ( EnableEntityReflections != 0 && HasDynScene != 0 && DynInstanceCount > 0 )
-		{
-			int instCount = clamp( DynInstanceCount, 0, 64 );
-			[loop]
-			for ( int ii = 0; ii < instCount; ii++ )
-			{
-				DynInstance inst = g_DynInstances[ii];
-				if ( !RayHitsAabb( origin, invReflDir, inst.WorldMin.xyz, inst.WorldMax.xyz, 1.5, bestT ) )
-					continue;
-				float3 lo = float3(
-					dot( float4( origin, 1.0 ), inst.InvRow0 ),
-					dot( float4( origin, 1.0 ), inst.InvRow1 ),
-					dot( float4( origin, 1.0 ), inst.InvRow2 ) );
-				float3 ld = float3(
-					dot( reflDir, inst.InvRow0.xyz ),
-					dot( reflDir, inst.InvRow1.xyz ),
-					dot( reflDir, inst.InvRow2.xyz ) );
-
-				uint dMatId;
-				float3 localN;
-				float2 dBary;
-				BvhTriUv dUv;
-				if ( TraceDynBlas( g_DynRigidNodes, g_DynRigidTris, g_DynRigidUvs, (int)inst.Meta.x, (int)inst.Meta.y, (int)inst.Meta.z, lo, ld, 1.5, bestT, dMatId, localN, dBary, dUv ) )
-				{
-					float3 wN = normalize( localN.x * inst.InvRow0.xyz + localN.y * inst.InvRow1.xyz + localN.z * inst.InvRow2.xyz );
-					anyHit = true;
-					hitPos = origin + reflDir * bestT;
-					hitN = dot( wN, -reflDir ) < 0.0 ? -wN : wN;
-					SampleDynMaterial( dMatId, dBary, dUv, inst.Tint.rgb, albedo, hitRough, hitMetal, hitEmissive );
-					hitAo = 1.0;
-					hitUnlitEmissive = false;
-				}
-			}
-		}
-
-		// Trace live emissive fire/flame/explosion/spark particle spheres so glowing flames appear in off-screen reflections!
-		if ( EnableEntityReflections != 0 && FireSphereCount > 0 )
-		{
-			int fCount = clamp( FireSphereCount, 0, 16 );
-			[loop]
-			for ( int fi = 0; fi < fCount; fi++ )
-			{
-				float4 f0 = g_FireSpheres[fi * 2 + 0];
-				float4 f1 = g_FireSpheres[fi * 2 + 1];
-				float3 tmpN = hitN;
-				if ( HitSphereRefl( origin, reflDir, f0.xyz, f0.w, 1.5, bestT, tmpN ) )
-				{
-					anyHit = true;
-					hitPos = origin + reflDir * bestT;
-					hitN = tmpN;
-					albedo = f1.rgb;
-					hitEmissive = max( f1.w, 1.0 );
-					hitUnlitEmissive = true;
-				}
-			}
-		}
-
-		if ( anyHit )
-		{
-			if ( hitUnlitEmissive )
-			{
-				bvhCol = albedo * max( hitEmissive, 1.0 );
-			}
-			else
-			{
-				float3 hitDiff = albedo * lerp( 1.0, 0.45, hitMetal );
-				float ndotl = saturate( dot( hitN, sunDir ) );
-				// Gate outdoor sky fill with a short sky-openness ray so enclosed dark interiors never glow in reflections!
-				float nightRefl = saturate( SkyStars );
-				float3 ambientFill = lerp( float3( 0.03, 0.03, 0.035 ), float3( 0.003, 0.004, 0.007 ), nightRefl );
-				float3 skyRayDir = normalize( hitN * 0.35 + float3( 0.0, 0.0, 1.0 ) );
-				if ( !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, skyRayDir, 1500.0 ) )
-					ambientFill = lerp( SkyHorizon, SkyZenith, 0.5 ) * ( 0.38 * lerp( 1.0, 0.06, nightRefl ) );
-				float3 lit = hitDiff * ( ambientFill * lerp( 0.25, 1.0, hitAo ) );
-				if ( hitEmissive > 0.01 )
-					lit += albedo * ( hitEmissive * 2.0 );
-				if ( ndotl > 0.01 )
-				{
-					if ( !TraceBvhAnyHitAlpha( hitPos + hitN * 0.5, sunDir, 10000.0 ) )
-					{
-						lit += hitDiff * SunColor * ndotl;
-						if ( EnablePbrMaterials != 0 && hitRough < 0.65 )
-						{
-							float3 f0Hit = lerp( float3( 0.04, 0.04, 0.04 ), max( albedo, float3( 0.35, 0.35, 0.35 ) ), hitMetal );
-							lit += f0Hit * SunColor * EvalReflGgxSpec( hitN, -reflDir, sunDir, hitRough );
-						}
-					}
-				}
-				if ( DynamicLightCount > 0 )
-					lit += hitDiff * EvalReflDynamicLights( hitPos, hitPos + hitN * 0.5, hitN );
-				bvhCol = lit;
-			}
-		}
-		else
-		{
-			float3 skyFb = EvalSky( reflDir, sunDir );
-			float3 skyReal;
-			float skyConf;
-			if ( SampleScreenSky( reflDir, skyReal, skyConf ) )
-				bvhCol = lerp( skyFb, skyReal, skyConf );
-			else
-				bvhCol = skyFb;
+			float3 gn = dot( gN, -reflDir ) < 0.0 ? -gN : gN;
+			float3 gPos = origin + reflDir * gT;
+			float3 gReflDir = reflect( reflDir, gn );
+			float gNdotV = saturate( dot( gn, -reflDir ) );
+			float gF = saturate( max( 0.04 + 0.96 * pow( 1.0 - gNdotV, 5.0 ), 0.06 ) * GlassReflectivity );
+			ReflHitInfo gHit;
+			TraceReflScene( gPos + gn * 1.2, gReflDir, 16000.0, true, gHit );
+			float3 gReflCol = ShadeReflHit( gHit, gReflDir, sunDir );
+			bvhCol = lerp( bvhCol * float3( 0.92, 0.97, 0.98 ), gReflCol, gF );
 		}
 	}
 
 	float3 radiance = lerp( bvhCol, ssrCol, ssrConf );
+
+	// 3. Physically based Snell refraction for water (Beer-Lambert absorption + underwater shadows/geometry)
+	//    and dielectric glass (parallel-plate lateral slab displacement + subtle refractive bend + tint).
+	float4 outRefr = 0.0;
+	if ( EnableRefraction != 0 && ( isWater || isGlass ) && camDist < 4000.0 && ( !isWater || waterEdge >= 0.02 ) )
+	{
+		float rStr = clamp( RefractionStrength, 0.0, 2.0 );
+		if ( isWater )
+		{
+			bool fromUnder = g_vCameraPositionWs.z < worldPos.z;
+			float3 baseN = fromUnder ? float3( 0.0, 0.0, -1.0 ) : float3( 0.0, 0.0, 1.0 );
+			float3 wNorm = fromUnder ? -normalWs : normalWs;
+			// Scale subtle WaterRippleNormal tilt for visible rippling refraction while keeping reflections smooth.
+			float3 rNorm = normalize( float3( wNorm.xy * ( 2.2 * rStr ), baseN.z ) );
+			if ( dot( rNorm, viewDir ) < 0.0 )
+				rNorm = baseN;
+
+			float ior = clamp( WaterIor, 1.01, 2.0 );
+			float eta = fromUnder ? ior : ( 1.0 / ior );
+			float3 refrDir = refract( -viewDir, rNorm, eta );
+			bool tir = dot( refrDir, refrDir ) < 1e-4;
+			if ( tir )
+			{
+				// Underwater total internal reflection beyond Snell's window (~48.6°).
+				outRefr = float4( max( radiance, 0.0 ), waterEdge );
+			}
+			else
+			{
+				refrDir = normalize( refrDir );
+				float3 rOrigin = worldPos - baseN * max( 0.6, camDist * 0.001 );
+				ReflHitInfo rHit;
+				TraceReflScene( rOrigin, refrDir, 5000.0, false, rHit );
+				float3 refrCol = ShadeReflHit( rHit, refrDir, sunDir );
+				float waterPath = rHit.anyHit ? rHit.t : 600.0;
+				float3 sigmaAbs = float3( 0.0075, 0.0024, 0.0013 ) * max( WaterAbsorption, 0.0 );
+				float3 absorb = exp( -sigmaAbs * min( waterPath, 1600.0 ) );
+				float sunSkyLum = max( lumaRefl( SunColor ) * 0.22 + lumaRefl( SkyHorizon ) * 0.30, 0.12 );
+				float3 waterScatter = float3( 0.012, 0.075, 0.110 ) * sunSkyLum;
+				refrCol = lerp( waterScatter, refrCol, absorb );
+				outRefr = float4( max( refrCol, 0.0 ), waterEdge );
+			}
+		}
+		else // isGlass
+		{
+			float gIor = clamp( GlassIor, 1.01, 2.2 );
+			float3 gIn = refract( -viewDir, normalWs, 1.0 / gIor );
+			if ( dot( gIn, gIn ) < 1e-4 )
+				gIn = -viewDir;
+			else
+				gIn = normalize( gIn );
+
+			// Keep thin-pane slab exit strictly in front of the nearest opaque surface behind the glass.
+			float behindDist = max( length( depthWorldPos - worldPos ) - 0.5, 0.5 );
+			float slab = min( 14.0 * rStr, behindDist );
+			float3 exitPos = worldPos + gIn * slab;
+			// Combine parallel-plate lateral shift with a gentle refractive bend so single-quad panes refract crisply.
+			float3 refrDir = normalize( lerp( -viewDir, gIn, saturate( 0.16 * rStr ) ) );
+			ReflHitInfo rHit;
+			TraceReflScene( exitPos, refrDir, 16000.0, true, rHit );
+			float3 refrCol = ShadeReflHit( rHit, refrDir, sunDir ) * float3( 0.91, 0.97, 0.98 );
+			float gTransmit = saturate( 0.85 * ( 1.0 - fresnel * 0.5 ) );
+			outRefr = float4( max( refrCol, 0.0 ), 1.0 + gTransmit );
+		}
+	}
+
 	OutRefl[id.xy] = float4( max( radiance, 0.0 ), reflWeight );
+	OutRefr[id.xy] = outRefr;
 }

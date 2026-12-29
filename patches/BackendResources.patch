@@ -1,0 +1,13 @@
+diff --git a/engine/Borealis.Backend/BackendResources.cs b/engine/Borealis.Backend/BackendResources.cs
+index 49a58b4f2..5d5af84d1 100644
+--- a/engine/Borealis.Backend/BackendResources.cs
++++ b/engine/Borealis.Backend/BackendResources.cs
+@@ -22,7 +22,7 @@ internal sealed class BackendTexture : GpuTexture
+ 	internal int DepthClears;
+ 
+ 	/// <summary>
+-	/// The path the device loaded it for (<see cref="BackendDevice.LoadedMaterialTexture"/>'s holds), null for any other: a
++	/// The path the device loaded it for (<see cref="BackendDevice.LoadedMaterialTexture(string, string)"/>'s holds), null for any other: a
+ 	/// field rather than a table beside it, whose entries the collector walks at every collection.
+ 	/// </summary>
+ 	internal string LoadedPath;

@@ -102,7 +102,7 @@ internal sealed partial class BorealisVulkanRenderBackend
 		for ( int i = 0; i < candidates.Length; i++ )
 		{
 			var name = candidates[i];
-			var raw = services.HoldMaterialTexture( materialPath, name, out var isHeld );
+			var raw = services.HoldMaterialTexture( materialPath, name, out var isHeld, pinStream: false );
 			if ( raw is null ) continue;
 			try
 			{

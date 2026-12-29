@@ -1,0 +1,13 @@
+diff --git a/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.Views.cs b/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.Views.cs
+index 35c5b9c74..5404f3515 100644
+--- a/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.Views.cs
++++ b/engine/Sandbox.Engine/Systems/Render/Gpu/BorealisVulkanRenderBackend.Views.cs
+@@ -143,7 +143,7 @@ internal sealed partial class BorealisVulkanRenderBackend
+ 					stream = image.Stream;
+ 				if ( !textures.TryGetValue( texture, out _ ) && Texture.MaterialOrigins.TryGetValue( texture, out var origin ) && origin is Texture.MaterialOrigin o )
+ 				{
+-					if ( services.HoldMaterialTexture( o.Material, o.Parameter, out var isHeld ) is not BackendTexture material ) continue;
++					if ( services.HoldMaterialTexture( o.Material, o.Parameter, out var isHeld, pinStream: false ) is not BackendTexture material ) continue;
+ 					handle = material.Handle;
+ 					stream = material.Stream;
+ 					if ( isHeld ) held = material;

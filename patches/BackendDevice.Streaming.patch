@@ -1,0 +1,70 @@
+diff --git a/engine/Borealis.Backend/BackendDevice.Streaming.cs b/engine/Borealis.Backend/BackendDevice.Streaming.cs
+index 2d94f8bea..dfa5618e3 100644
+--- a/engine/Borealis.Backend/BackendDevice.Streaming.cs
++++ b/engine/Borealis.Backend/BackendDevice.Streaming.cs
+@@ -90,24 +90,27 @@ public sealed partial class BackendDevice
+ 
+ 	// Model reads no model was made from, by when they were first seen so, and the paths of the models made (reused)
+ 	readonly Dictionary<string, long> unmadeReads = new( StringComparer.OrdinalIgnoreCase );
++	readonly Dictionary<string, long> worldNodeMadeAt = new( StringComparer.OrdinalIgnoreCase );
+ 	readonly HashSet<string> madePaths = new( StringComparer.OrdinalIgnoreCase );
+ 	int madeCapacity;
+ 
++	static bool IsWorldNodePath( string path ) => path.Contains( "/worldnodes/", StringComparison.OrdinalIgnoreCase );
++
+ 	// Model reads begun and models made or freed, counted; the count the last look at the reads saw, and whether a read was
+ 	// still going then. A look with nothing new to see is skipped: it walked every made model and every read each frame
+ 	int modelReadChanges, modelReadsSeen = -1;
+ 	bool modelReadsOpen;
+ 
+ 	/// <summary>
+-	/// On the frame thread, discard unused model reads after <see cref="ReadAheadSeconds"/>. The next request reads the
+-	/// model again.
++	/// On the frame thread, discard unused model reads (and completed static worldnode reads already uploaded to the GPU)
++	/// after <see cref="ReadAheadSeconds"/>. The next request reads the model again.
+ 	/// </summary>
+ 	void FreeUnmadeModelReads( long due )
+ 	{
+-		if ( modelReads.IsEmpty && unmadeReads.Count == 0 ) return;
++		if ( modelReads.IsEmpty && unmadeReads.Count == 0 && worldNodeMadeAt.Count == 0 ) return;
+ 
+ 		var changes = Volatile.Read( ref modelReadChanges );
+-		if ( unmadeReads.Count == 0 && !modelReadsOpen && changes == modelReadsSeen ) return;
++		if ( unmadeReads.Count == 0 && worldNodeMadeAt.Count == 0 && !modelReadsOpen && changes == modelReadsSeen ) return;
+ 		(modelReadsSeen, modelReadsOpen) = (changes, false);
+ 
+ 		madePaths.Clear();
+@@ -122,7 +125,21 @@ public sealed partial class BackendDevice
+ 				continue;
+ 			}
+ 
+-			if ( madePaths.Contains( path ) ) continue;
++			if ( madePaths.Contains( path ) )
++			{
++				// Static worldnode aggregate meshes only use one mesh-group mask and are already on the GPU:
++				// keeping their raw ModelFile vertex/index byte arrays duplicates 300-500+ MB on large maps.
++				if ( IsWorldNodePath( path ) )
++				{
++					if ( !worldNodeMadeAt.TryGetValue( path, out var madeAt ) ) worldNodeMadeAt[path] = now;
++					else if ( madeAt <= due )
++					{
++						modelReads.TryRemove( new KeyValuePair<string, Task<ModelFile>>( path, read ) );
++						worldNodeMadeAt.Remove( path );
++					}
++				}
++				continue;
++			}
+ 			if ( !unmadeReads.TryGetValue( path, out var since ) ) unmadeReads[path] = now;
+ 			else if ( since <= due ) modelReads.TryRemove( new KeyValuePair<string, Task<ModelFile>>( path, read ) );
+ 		}
+@@ -132,6 +149,10 @@ public sealed partial class BackendDevice
+ 		{
+ 			if ( madePaths.Contains( path ) || !modelReads.ContainsKey( path ) ) unmadeReads.Remove( path );
+ 		}
++		foreach ( var path in worldNodeMadeAt.Keys )
++		{
++			if ( !madePaths.Contains( path ) || !modelReads.ContainsKey( path ) ) worldNodeMadeAt.Remove( path );
++		}
+ 	}
+ 
+ 	/// <summary>

@@ -66,14 +66,22 @@
 		nameof( SoftRT.ViewMode ),
 		nameof( SoftRT.QualityPreset ),
 		nameof( SoftRT.TimeOfDay ),
+		nameof( SoftRT.TimeHour ),
+		nameof( SoftRT.SkyCloudiness ),
 		nameof( SoftRT.Exposure ),
 		nameof( SoftRT.FollowSceneSun ),
+		nameof( SoftRT.CustomSunAngle ),
 		nameof( SoftRT.SunElevation ),
 		nameof( SoftRT.SunAzimuth ),
 		nameof( SoftRT.SunColor ),
 		nameof( SoftRT.SunIntensity ),
 		nameof( SoftRT.SunRadius ),
-		nameof( SoftRT.ContactHardening )
+		nameof( SoftRT.ContactHardening ),
+		nameof( SoftRT.EnableVolumetrics ),
+		nameof( SoftRT.VolumetricIntensity ),
+		nameof( SoftRT.VolumetricDensity ),
+		nameof( SoftRT.VolumetricAnisotropy ),
+		nameof( SoftRT.VolumetricDistance )
 	};
 
 	static readonly HashSet<string> GiAoProps = new( StringComparer.Ordinal )
@@ -103,11 +111,18 @@
 		nameof( SoftRT.SpecularStrength ),
 		nameof( SoftRT.EnableSSS ),
 		nameof( SoftRT.SssStrength ),
+		nameof( SoftRT.EnableEmissiveLights ),
+		nameof( SoftRT.EmissiveStrength ),
 		nameof( SoftRT.EnableHybridSsr ),
 		nameof( SoftRT.EnableTexturedRefl ),
 		nameof( SoftRT.EnableEntityReflections ),
 		nameof( SoftRT.EnableGlassReflections ),
 		nameof( SoftRT.GlassReflectivity ),
+		nameof( SoftRT.EnableRefraction ),
+		nameof( SoftRT.RefractionStrength ),
+		nameof( SoftRT.WaterIor ),
+		nameof( SoftRT.GlassIor ),
+		nameof( SoftRT.WaterAbsorption ),
 		nameof( SoftRT.ReflectionStrength ),
 		nameof( SoftRT.RoughnessCutoff ),
 		nameof( SoftRT.ForceGloss )
@@ -116,6 +131,7 @@
 	static readonly HashSet<string> PerfProps = new( StringComparer.Ordinal )
 	{
 		nameof( SoftRT.ResolutionScale ),
+		nameof( SoftRT.GiResolutionScale ),
 		nameof( SoftRT.EnableDynamicLights ),
 		nameof( SoftRT.DynamicLightScale ),
 		nameof( SoftRT.ViewmodelLighting ),
@@ -178,13 +194,21 @@
 			if ( !EffectEnabled ) return "Disabled";
 			if ( fx.IsBvhLoading ) return "Building BVH...";
 			if ( !fx.IsBvhReady ) return "Waiting for map...";
-			return $"{fx.TimeOfDay} · {fx.GiBounces} bounce{(fx.GiBounces == 1 ? "" : "s")} · {fx.ResolutionScale * 100f:F0}%";
+			string todLabel = fx.TimeOfDay == SoftRTTimeOfDay.Custom
+				? $"Custom {(int)(((fx.TimeHour % 24f) + 24f) % 24f):D2}:{(int)((((fx.TimeHour % 24f) + 24f) % 24f % 1f) * 60f):D2}"
+				: fx.TimeOfDay.ToString();
+			return $"{todLabel} · {fx.GiBounces} bounce{(fx.GiBounces == 1 ? "" : "s")} · {fx.ResolutionScale * 100f:F0}%";
 		}
 	}
 
 	int SettingsRevision => Effect is not { } fx
 		? 0
-		: HashCode.Combine( _page, fx.QualityPreset, fx.TimeOfDay, fx.GiBounces, fx.ViewMode, fx.ResolutionScale, fx.OverrideLighting, EffectEnabled );
+		: HashCode.Combine(
+			HashCode.Combine( _page, fx.QualityPreset, fx.TimeOfDay, fx.CustomSunAngle ),
+			HashCode.Combine( fx.FollowSceneSun, fx.GiBounces, fx.ViewMode, fx.ResolutionScale ),
+			fx.OverrideLighting,
+			EffectEnabled
+		);
 
 	protected override void OnTreeFirstBuilt()
 	{
@@ -235,9 +259,25 @@
 	bool FilterForPage( SerializedProperty prop )
 	{
 		if ( !UISheet.PropertiesAndButtons( prop ) ) return false;
+		if ( _page == Page.Look )
+		{
+			if ( !LookProps.Contains( prop.Name ) || Effect is not { } fx ) return false;
+			bool isMapDefault = fx.TimeOfDay == SoftRTTimeOfDay.MapDefault;
+			bool isCustom = fx.TimeOfDay == SoftRTTimeOfDay.Custom;
+			bool angleUnlocked = isMapDefault ? !fx.FollowSceneSun : fx.CustomSunAngle;
+			return prop.Name switch
+			{
+				nameof( SoftRT.TimeHour ) => isCustom,
+				nameof( SoftRT.SkyCloudiness ) => isCustom || (isMapDefault && !fx.FollowSceneSun),
+				nameof( SoftRT.FollowSceneSun ) => isMapDefault,
+				nameof( SoftRT.CustomSunAngle ) => !isMapDefault,
+				nameof( SoftRT.SunElevation ) => angleUnlocked,
+				nameof( SoftRT.SunAzimuth ) => angleUnlocked,
+				_ => true
+			};
+		}
 		return _page switch
 		{
-			Page.Look => LookProps.Contains( prop.Name ),
 			Page.GiAo => GiAoProps.Contains( prop.Name ),
 			Page.Materials => MaterialProps.Contains( prop.Name ),
 			Page.Perf => PerfProps.Contains( prop.Name ),
@@ -261,7 +301,7 @@
 			EffectEnabled,
 			fx?.IsBvhReady,
 			fx?.IsBvhLoading,
-			HashCode.Combine( fx?.TimeOfDay, fx?.GiBounces, fx?.ResolutionScale, fx?.QualityPreset, _customPos?.GetHashCode() ?? 0 )
+			HashCode.Combine( fx?.TimeOfDay, fx?.TimeHour, fx?.CustomSunAngle, fx?.FollowSceneSun, fx?.GiBounces, fx?.ResolutionScale, fx?.QualityPreset, _customPos?.GetHashCode() ?? 0 )
 		);
 	}
 }

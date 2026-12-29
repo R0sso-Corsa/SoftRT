@@ -218,7 +218,7 @@ bool TraceDynAnyHitExcludeHost( float3 origin, float3 dir, float minT, float max
 			return true;
 	}
 
-	int instCount = clamp( DynInstanceCount, 0, 64 );
+	int instCount = clamp( DynInstanceCount, 0, 192 );
 	[loop]
 	for ( int ii = 0; ii < instCount; ii++ )
 	{
@@ -277,7 +277,7 @@ bool TraceDynClosestHit( float3 origin, float3 dir, float minT, inout float best
 		}
 	}
 
-	int instCount = clamp( DynInstanceCount, 0, 64 );
+	int instCount = clamp( DynInstanceCount, 0, 192 );
 	[loop]
 	for ( int ii = 0; ii < instCount; ii++ )
 	{
@@ -324,7 +324,7 @@ bool TraceDynClosestDist( float3 origin, float3 dir, float minT, inout float bes
 			hitAny = true;
 	}
 
-	int instCount = clamp( DynInstanceCount, 0, 64 );
+	int instCount = clamp( DynInstanceCount, 0, 192 );
 	[loop]
 	for ( int ii = 0; ii < instCount; ii++ )
 	{
